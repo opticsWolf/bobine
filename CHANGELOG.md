@@ -1,6 +1,6 @@
 # Changelog — bobine
 
-## 0.10.1 — unreleased
+## 0.10.1 — 2026-11-29
 
 - **Accept embroider 0.16.** The dependency is `embroider = ">=0.15,
   <0.17"`, so okfgraph 0.16 (embroider 0.15.1) and okfgraph 0.17
