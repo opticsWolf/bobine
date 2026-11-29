@@ -1,5 +1,13 @@
 # Changelog — bobine
 
+## 0.10.1 — unreleased
+
+- **Accept embroider 0.16.** The dependency is `embroider = ">=0.15,
+  <0.17"`, so okfgraph 0.16 (embroider 0.15.1) and okfgraph 0.17
+  (embroider 0.16.0) each link one embroider instead of two. 0.16 only adds
+  embroider's `registry` feature; its default `runtime` keeps every API
+  bobine uses. No behaviour change; the lock resolves 0.16.0.
+
 ## 0.10.0 — 2026-11-22
 
 - **Tagged PDF math and provenance.** Read `/Formula` structure elements,

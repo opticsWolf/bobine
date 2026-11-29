@@ -1,6 +1,6 @@
 [package]
 name = "bobine"
-version = "0.10.0"
+version = "0.10.1"
 edition = "2024"
 rust-version = "1.88"
 description = "PDF / Office / text → Markdown ingestion engine with ONNX formula OCR (TexTeller), layout analysis and OCR"
@@ -47,8 +47,10 @@ ort = { version = "2.0.0-rc.13", features = ["load-dynamic", "cuda", "rocm", "di
 
 # Shared ONNX plumbing: provider mapping, clone-and-fallback registration,
 # corrected CUDA probe (EP availability, not the lax registration probe this
-# crate used to carry), session policy. Also used by OKFgraph.
-embroider = "0.15"
+# crate used to carry), session policy. Also used by OKFgraph. Both 0.15
+# and 0.16 (which only adds the `registry` feature; the default `runtime`
+# keeps every API used here), so okfgraph 0.16 and 0.17 each link one copy.
+embroider = ">=0.15, <0.17"
 
 # HuggingFace tokenizers (BPE tokenizer for TexTeller RoBERTa decoder)
 tokenizers = "0.21"
