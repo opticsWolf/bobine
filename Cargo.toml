@@ -1,6 +1,6 @@
 [package]
 name = "bobine"
-version = "0.10.1"
+version = "0.10.2"
 edition = "2024"
 rust-version = "1.88"
 description = "PDF / Office / text → Markdown ingestion engine with ONNX formula OCR (TexTeller), layout analysis and OCR"
@@ -43,7 +43,12 @@ office_oxide = "0.1"
 # ONNX Runtime (TexTeller / RapidLayout / RapidOCR).
 # load-dynamic: the shared library is located at runtime (ORT_DYLIB_PATH).
 # Provider features below only gate registration code — nothing links.
-ort = { version = "2.0.0-rc.13", features = ["load-dynamic", "cuda", "rocm", "directml", "openvino", "coreml", "tensorrt", "half"] }
+# Pinned exactly: cargo reads a bare `2.0.0-rc.13` as `^2.0.0-rc.13`, so a
+# fresh resolve took 2.0.0-rc.15, which broke this crate: rc.15 makes
+# `Session::builder` take an `&Environment` and turns
+# `ExecutionProvider::is_available` into an associated function. Same pin
+# as embroider 0.16.1.
+ort = { version = "=2.0.0-rc.13", features = ["load-dynamic", "cuda", "rocm", "directml", "openvino", "coreml", "tensorrt", "half"] }
 
 # Shared ONNX plumbing: provider mapping, clone-and-fallback registration,
 # corrected CUDA probe (EP availability, not the lax registration probe this

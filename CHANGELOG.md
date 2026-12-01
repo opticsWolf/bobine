@@ -1,5 +1,15 @@
 # Changelog — bobine
 
+## 0.10.2 — 2026-12-01
+
+- **`ort` is pinned exactly (`=2.0.0-rc.13`).** Cargo reads a bare
+  `2.0.0-rc.13` as `^2.0.0-rc.13`, so a fresh resolve took `2.0.0-rc.15`
+  and the crate stopped compiling: rc.15 makes `Session::builder` take an
+  `&Environment` and turns `ExecutionProvider::is_available` into an
+  associated function. The ONNX Runtime you load is unchanged (API 27,
+  1.27 or newer; 1.31.1 recommended). No code changes; same fix as
+  embroider 0.16.1.
+
 ## 0.10.1 — 2026-11-29
 
 - **Accept embroider 0.16.** The dependency is `embroider = ">=0.15,
