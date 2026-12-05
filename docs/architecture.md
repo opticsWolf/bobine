@@ -300,7 +300,7 @@ every CPU box (the dylib's own commit-time fallback warning was the only
 reveal). On CPU-only ONNX Runtime builds the probe is false and every slot
 resolves to plain CPU — zero cost, no config needed either way.
 
-Ownership boundary with embroider (floor `>=0.15, <0.16`, the crate
+Ownership boundary with embroider (range `>=0.15, <0.18`, the crate
 version okfgraph pins): this engine takes the session policy
 (`SessionPolicy`), provider plumbing (`apply_providers`, `cuda_available`),
 the shared pin resolution and cache surface (`cache_info_files`,

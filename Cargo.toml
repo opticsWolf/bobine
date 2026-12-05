@@ -1,6 +1,6 @@
 [package]
 name = "bobine"
-version = "0.10.2"
+version = "0.10.3"
 edition = "2024"
 rust-version = "1.88"
 description = "PDF / Office / text → Markdown ingestion engine with ONNX formula OCR (TexTeller), layout analysis and OCR"
@@ -47,15 +47,16 @@ office_oxide = "0.1"
 # fresh resolve took 2.0.0-rc.15, which broke this crate: rc.15 makes
 # `Session::builder` take an `&Environment` and turns
 # `ExecutionProvider::is_available` into an associated function. Same pin
-# as embroider 0.16.1.
+# as embroider 0.17.0.
 ort = { version = "=2.0.0-rc.13", features = ["load-dynamic", "cuda", "rocm", "directml", "openvino", "coreml", "tensorrt", "half"] }
 
 # Shared ONNX plumbing: provider mapping, clone-and-fallback registration,
 # corrected CUDA probe (EP availability, not the lax registration probe this
-# crate used to carry), session policy. Also used by OKFgraph. Both 0.15
-# and 0.16 (which only adds the `registry` feature; the default `runtime`
-# keeps every API used here), so okfgraph 0.16 and 0.17 each link one copy.
-embroider = ">=0.15, <0.17"
+# crate used to carry), session policy. Also used by OKFgraph. 0.15, 0.16
+# and 0.17 all keep the default `runtime` surface used here — 0.16 only adds
+# the `registry` feature, 0.17 the optional `tts` kind — so consumers pinning
+# any of them link one embroider instead of two.
+embroider = ">=0.15, <0.18"
 
 # HuggingFace tokenizers (BPE tokenizer for TexTeller RoBERTa decoder)
 tokenizers = "0.21"

@@ -1,5 +1,16 @@
 # Changelog — bobine
 
+## 0.10.3 — 2026-12-05
+
+- **Accept embroider 0.17.** The dependency widens to `embroider = ">=0.15,
+  <0.18"` and the lock resolves 0.17.0, so a stack shares one embroider
+  instead of linking 0.16 and 0.17 side by side. 0.17 adds a `tts` registry
+  kind (Supertonic 3 speech: four graphs plus a voice set) behind a new
+  optional `tts` feature; the default `runtime` keeps every API used here,
+  embedding/rerank/decision vectors are unchanged, and `ort` stays pinned at
+  `=2.0.0-rc.13`, so this crate's own exact pin still agrees. No code
+  changes.
+
 ## 0.10.2 — 2026-12-01
 
 - **`ort` is pinned exactly (`=2.0.0-rc.13`).** Cargo reads a bare
