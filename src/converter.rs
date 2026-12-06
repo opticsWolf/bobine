@@ -1399,16 +1399,8 @@ impl HybridConverter {
             )));
         }
         crate::input_limits::ensure_input_file_size(path)?;
-        let ext = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("")
-            .to_lowercase();
         std::fs::create_dir_all(work_dir)?;
-        if ext == "pdf" {
-            return self.convert_pdf_with(path, work_dir, hooks);
-        }
-        self.convert(path, work_dir)
+        self.convert_with(path, work_dir, hooks)
     }
 
     /// The full ingestion pipeline on this converter (0.9, plan B4).
@@ -1470,17 +1462,32 @@ impl HybridConverter {
 
     pub fn convert(&mut self, input: &Path, work_dir: &Path) -> Result<String> {
         crate::input_limits::ensure_input_file_size(input)?;
-        match route_for(input) {
-            Route::Pdf => self.convert_pdf(input, work_dir),
-            Route::Office => self.convert_office_staged(input, work_dir),
+        self.convert_with(input, work_dir, &ProgressHooks::default())
+    }
+
+    /// Route one source to its parser, hooks included.
+    ///
+    /// The single dispatch point behind [`Self::convert`] (default hooks) and
+    /// `convert_to_markdown_with` (caller hooks). It runs no checks of its
+    /// own: `convert` keeps its size guard and stays without `ensure_open`
+    /// or `create_dir_all`, which belong to the pipeline entry points.
+    fn convert_with(
+        &mut self,
+        path: &Path,
+        work_dir: &Path,
+        hooks: &ProgressHooks<'_>,
+    ) -> Result<String> {
+        match route_for(path) {
+            Route::Pdf => self.convert_pdf_with(path, work_dir, hooks),
+            Route::Office => self.convert_office_staged(path, work_dir),
             // Structured source beats the text fallback: JATS carries
             // MathML/table/figure structure that plain UTF-8 reading
             // would flatten into tag soup.
             Route::Jats => {
-                let doc = self.convert_jats(input, work_dir)?;
+                let doc = self.convert_jats(path, work_dir)?;
                 std::fs::read_to_string(&doc.md_path).map_err(BobineError::Io)
             }
-            Route::Text => self.convert_text(input),
+            Route::Text => self.convert_text(path),
         }
     }
 
