@@ -24,10 +24,14 @@ use tracing::warn;
 
 use crate::assets::{ASSET_STORE_DIRNAME, is_image_ext, stage_images};
 use crate::config::ConverterConfig;
-use crate::converter::{HybridConverter, ProgressHooks};
+use crate::converter::{HybridConverter, ProgressHooks, Route, looks_like_jats_article, route_for};
 use crate::error::{BobineError, Result};
 
 /// Extensions convertible to markdown (Office + PDF).
+///
+/// Extension list only — [`is_supported`] is authoritative: it also accepts
+/// `.xml`/`.jats` files whose root element is a JATS `<article>`, which this
+/// constant cannot express.
 pub const SUPPORTED_EXTENSIONS: &[&str] = &["pdf", "docx", "xlsx", "pptx", "doc", "xls", "ppt"];
 
 /// Plain-text extensions converted by reading as UTF-8.
@@ -41,9 +45,22 @@ fn ext_of(path: &Path) -> String {
 }
 
 /// True when `path` is a document bobine can ingest.
+///
+/// Extension first, then content: the converter routes `.xml`/`.jats` to the
+/// JATS parser, so those count only when the file parses as UTF-8 and its
+/// root element is `<article>`. An unreadable or non-article XML is skipped
+/// instead of failing the whole folder ingest.
 pub fn is_supported(path: &Path) -> bool {
     let e = ext_of(path);
-    SUPPORTED_EXTENSIONS.contains(&e.as_str()) || TEXT_EXTS.contains(&e.as_str())
+    if SUPPORTED_EXTENSIONS.contains(&e.as_str()) || TEXT_EXTS.contains(&e.as_str()) {
+        return true;
+    }
+    if matches!(route_for(path), Route::Jats) {
+        return std::fs::read_to_string(path)
+            .map(|xml| looks_like_jats_article(&xml))
+            .unwrap_or(false);
+    }
+    false
 }
 
 /// Result of a [`lint`](crate::pipeline) hook invocation.

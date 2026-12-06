@@ -1285,6 +1285,38 @@ pub struct RuntimeReport {
     pub passes: Vec<(&'static str, PassReport)>,
 }
 
+/// Conversion path a source file takes.
+///
+/// The one routing decision, shared by [`HybridConverter::convert`] and
+/// [`crate::pipeline::is_supported`]: a folder ingest that says "supported"
+/// must be a file the converter will actually parse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Route {
+    Pdf,
+    Office,
+    Jats,
+    Text,
+}
+
+/// Extension-based routing (case-insensitive).
+///
+/// Structured source beats the text fallback: `.xml`/`.jats` go to the JATS
+/// parser, which only lends them meaning when the root element is
+/// `<article>` — [`crate::pipeline::is_supported`] sniffs that.
+pub(crate) fn route_for(path: &Path) -> Route {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+    match ext.as_str() {
+        "pdf" => Route::Pdf,
+        "docx" | "xlsx" | "pptx" | "doc" | "xls" | "ppt" => Route::Office,
+        "xml" | "jats" => Route::Jats,
+        _ => Route::Text,
+    }
+}
+
 pub struct HybridConverter {
     #[allow(dead_code)]
     pub config: ConverterConfig,
@@ -1438,24 +1470,17 @@ impl HybridConverter {
 
     pub fn convert(&mut self, input: &Path, work_dir: &Path) -> Result<String> {
         crate::input_limits::ensure_input_file_size(input)?;
-        let ext = input
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("")
-            .to_lowercase();
-        match ext.as_str() {
-            "pdf" => self.convert_pdf(input, work_dir),
-            "docx" | "xlsx" | "pptx" | "doc" | "xls" | "ppt" => {
-                self.convert_office_staged(input, work_dir)
-            }
+        match route_for(input) {
+            Route::Pdf => self.convert_pdf(input, work_dir),
+            Route::Office => self.convert_office_staged(input, work_dir),
             // Structured source beats the text fallback: JATS carries
             // MathML/table/figure structure that plain UTF-8 reading
             // would flatten into tag soup.
-            "xml" | "jats" => {
+            Route::Jats => {
                 let doc = self.convert_jats(input, work_dir)?;
                 std::fs::read_to_string(&doc.md_path).map_err(BobineError::Io)
             }
-            _ => self.convert_text(input),
+            Route::Text => self.convert_text(input),
         }
     }
 
@@ -3446,7 +3471,11 @@ fn splice(md: &str, replacements: &[(String, String)]) -> String {
     result
 }
 
-fn looks_like_jats_article(xml: &str) -> bool {
+/// True when `xml` parses and its root element is JATS `<article>`.
+///
+/// Shared with [`crate::pipeline::is_supported`], which admits `.xml`/`.jats`
+/// on content alone: a generic `<config>`/`<feed>` is not a document.
+pub(crate) fn looks_like_jats_article(xml: &str) -> bool {
     roxmltree::Document::parse(xml)
         .ok()
         .map(|document| document.root_element().tag_name().name() == "article")
