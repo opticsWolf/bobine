@@ -79,3 +79,6 @@ docs/_build/
 # okfgraph local graph (derived artifact, reimport via `okf import --all`)
 /kb.db
 /kb.db.lock
+
+# CodeRadar
+.coderadar/

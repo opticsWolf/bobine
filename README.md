@@ -300,7 +300,11 @@ associated MathML file (`/AF`). Bobine converts these sources to LaTeX,
 places them by page position, and suppresses only overlapping formula OCR
 candidates. `/Alt` remains descriptive text, not formula input. The latest
 conversion's source counts and warnings are available from
-`HybridConverter.math_source_report()`. KaTeX validation is enabled in the
+`HybridConverter.math_source_report()`; `last_report()` says how the latest
+run went (`success`, `partial_success` or `cancelled`, pages per routing path,
+and a per-page issue for every ONNX fallback, image-extraction failure or
+unreadable tagged math), and `gate_stats()` gives the render-gate counters.
+All three describe the most recent run only. KaTeX validation is enabled in the
 published Python wheels; it is opt-in for Rust builds with `math-validate`.
 Rust callers can opt into `math-export` and use `render_math_markup` to render
 HTML, MathML, or both. The default Rust build includes neither feature.
@@ -340,7 +344,8 @@ Publisher full-text XML (`.xml` / `.jats`) routes to `convert_jats`
 pipes, figures as `![alt](href)` with remote URLs preserved, sections
 as headings. Returns `JatsDocument { md_path, title, n_formulas,
 n_figures, n_tables }`; Python: `bobine.convert_jats` /
-`converter.convert_jats`. See the
+`converter.convert_jats`. Folder ingest picks up `.xml` / `.jats` files
+whose root element is `<article>` and skips other XML. See the
 [proposal](https://github.com/opticsWolf/bobine/blob/main/docs/proposal_jats_mml.md)
 for the P-A→P-D ladder (sanitizer, benchmark harness, okfgraph/gossamer
 phases).
@@ -392,6 +397,7 @@ matches `Cargo.toml`. CI runs it in the linux wheel job.
 - [**Proposal: JATS/MathML formulas**](https://github.com/opticsWolf/bobine/blob/main/docs/proposal_jats_mml.md) — `mml_to_tex` in Rust, JATS input adapter, OCR sanitizer + benchmark, okfgraph/gossamer phases
 - [**Proposal: POTATR page tables**](https://github.com/opticsWolf/bobine/blob/main/docs/proposal_potatr.md) — opt-in `table_backend`, triple-gate Auto flip
 - [**CID render blocker**](https://github.com/opticsWolf/bobine/blob/main/docs/cid_render_blocker.md) — pdf_oxide Type0 defect (upstream #3098), render-health gate, P-D numbers withheld
+- [**Lessons from Docling — implementation plan**](https://github.com/opticsWolf/bobine/blob/main/docs/docling_lessons_implementation_plan.md) — CodeRadar-backed plan for a source/format registry, structured IR, named stages, exporters, and result diagnostics
 
 ## License
 
