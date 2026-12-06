@@ -14,18 +14,22 @@
 //
 // Requires ONNX Runtime and the model cache, and takes a long while — the
 // 5-page arXiv paper alone is ~6 min in Auto and ~17 min in Surgical on a
-// 16-core CPU — so the tests skip, and never fail, when `ORT_DYLIB_PATH` is
-// unset or the models cannot be loaded. This target therefore stays green on
-// a machine without ONNX Runtime.
+// 16-core CPU — so both tests are `#[ignore]`d (run them with `--ignored`),
+// and they skip, never fail, when `ORT_DYLIB_PATH` is unset or the models
+// cannot be loaded. A page that falls back from ONNX to the fast path is a
+// failure, not a match: `last_report()` must carry no `ModelFallback`.
 //
-// Record goldens after an *intentional* output change:
-//   ORT_DYLIB_PATH=<onnxruntime.dll> BOBINE_UPDATE_GOLDENS=1 \
-//     cargo test --release --test test_golden_models -- --nocapture --test-threads=1
+// Check:
+//   ORT_DYLIB_PATH=<onnxruntime.dll> \
+//     cargo test --release --test test_golden_models -- --ignored --test-threads=1
+// Record goldens after an *intentional* output change: add
+// BOBINE_UPDATE_GOLDENS=1 to the line above.
 
 use std::path::{Path, PathBuf};
 
 use bobine::{
-    BobineError, ConverterConfig, HybridConverter, RenderOpts, RoutingMode, RoutingOpts, TextOpts,
+    BobineError, ConverterConfig, HybridConverter, IssueKind, RenderOpts, RoutingMode, RoutingOpts,
+    TextOpts,
 };
 
 /// The model-routing corpus: one scanned raster (no text layer → layout+OCR),
@@ -143,7 +147,6 @@ enum Outcome {
     Skipped(String),
 }
 
-#[allow(clippy::too_many_arguments)]
 fn check_fixture(
     tag: &str,
     name: &str,
@@ -176,6 +179,21 @@ fn check_fixture(
         }
         Err(e) => return Err(format!("{tag}/{name}: conversion failed: {e}")),
     };
+    // A model failure mid-document degrades to the fast path with only a
+    // warn!; without this check such a run could match a golden by accident.
+    let fallbacks: Vec<String> = conv
+        .last_report()
+        .issues
+        .iter()
+        .filter(|issue| issue.kind == IssueKind::ModelFallback)
+        .map(|issue| format!("page {}: {}", issue.page + 1, issue.message))
+        .collect();
+    if !fallbacks.is_empty() {
+        return Err(format!(
+            "{tag}/{name}: model path fell back to the fast path:\n{}",
+            fallbacks.join("\n")
+        ));
+    }
     let normalized = normalize(&md);
     let golden_path = golden_path_for(golden_path);
 
@@ -255,6 +273,7 @@ fn run_mode(mode: RoutingMode, tag: &str) {
 /// Its table region never reaches SLANet in this mode; the Always-mode table
 /// path is pinned by `test_potatr_parity::potatr_routing_matches_golden_on_clean_table`.
 #[test]
+#[ignore = "needs ORT dylib + model cache, ~10 min: --ignored"]
 fn auto_corpus_matches_model_goldens() {
     run_mode(RoutingMode::Auto, "auto");
 }
@@ -267,6 +286,7 @@ fn auto_corpus_matches_model_goldens() {
 /// `potatr_table` has no math-font glyphs and no layout fallback regions, so
 /// both modes leave it byte-identical to `tests/golden/potatr_table.golden.md`.
 #[test]
+#[ignore = "needs ORT dylib + model cache, ~20 min: --ignored"]
 fn surgical_corpus_matches_model_goldens() {
     run_mode(RoutingMode::Surgical, "surgical");
 }

@@ -275,7 +275,7 @@ markdown it produces is pinned by `tests/test_golden_models.rs`.
 | RAM | 31.9 GB |
 | OS | Windows 11 Pro, build 26300 |
 | Rust | `rustc 1.100.0`, `--release` profile (`opt-level=3`) |
-| ONNX Runtime | 1.30.0 (`~/.venv/Lib/site-packages/onnxruntime/capi/onnxruntime.dll`) |
+| ONNX Runtime | 1.30.0 (the `onnxruntime` Python wheel's `onnxruntime.dll`) |
 | Providers | `CPUExecutionProvider` only — no GPU cell measured |
 | Model cache | `~/.cache/huggingface/hub`, pre-populated (no download during the runs) |
 
@@ -286,7 +286,7 @@ process** (process isolation is what makes peak RSS attributable to a cell),
 after the mode's fixed model preload:
 
 ```bash
-export ORT_DYLIB_PATH=C:/Users/Main/.venv/Lib/site-packages/onnxruntime/capi/onnxruntime.dll
+export ORT_DYLIB_PATH=<path to onnxruntime.dll / libonnxruntime.so>
 cargo run --release --example baseline_timings -- 2608.05540 auto   # one cell
 cargo run --release --example baseline_timings                     # whole matrix
 ```
@@ -372,6 +372,8 @@ Recorded on Windows; no `.linux.golden.md` variants exist (the test reads one
 when present, so a divergent Linux run can add its own). Two consecutive
 verification runs after recording matched byte-for-byte (1790 s and 1778 s for
 the pair of tests), so the OCR and TexTeller output is reproducible on this
-machine. The tests skip — never fail — when `ORT_DYLIB_PATH` is unset or the
-model cache cannot supply the weights, and re-record with
-`BOBINE_UPDATE_GOLDENS=1`.
+machine. At ~30 minutes per pass the tests are `#[ignore]`d: run them with
+`cargo test --release --test test_golden_models -- --ignored --test-threads=1`.
+They skip — never fail — when `ORT_DYLIB_PATH` is unset or the model cache
+cannot supply the weights, fail when a page silently falls back from ONNX to
+the fast path, and re-record with `BOBINE_UPDATE_GOLDENS=1`.
