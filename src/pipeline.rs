@@ -193,14 +193,10 @@ pub fn ingest_with_converter(
     let (md_text, image_count) = stage_images(&md, path, output_dir, stem)?;
     std::fs::write(&md_path, &md_text)?;
 
-    let page_count = if ext_of(path) == "pdf" {
-        pdf_oxide::api::Pdf::open(path)
-            .and_then(|mut p| p.page_count())
-            .map(|n| n as usize)
-            .unwrap_or_else(|e| {
-                warn!("page count failed for {}: {e}", path.display());
-                0
-            })
+    // The PDF pass already counted the pages; re-opening the file here used
+    // to parse every PDF twice per ingest.
+    let page_count = if matches!(route_for(path), Route::Pdf) {
+        converter.last_page_count()
     } else {
         0
     };

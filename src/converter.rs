@@ -1327,6 +1327,10 @@ pub struct HybridConverter {
     pub gate_stats: RenderGateStats,
     /// Provenance and validation counters from the most recent PDF pass.
     math_source_report: MathSourceReport,
+    /// Total page count of the document the last PDF pass opened (0 before
+    /// any pass, or when the source could not report one). Private: the
+    /// pipeline reads it instead of opening the PDF a second time.
+    last_page_count: usize,
     /// Set by [`HybridConverter::close`]; a closed converter refuses work.
     closed: bool,
 }
@@ -1339,6 +1343,7 @@ impl HybridConverter {
             engine,
             gate_stats: RenderGateStats::default(),
             math_source_report: MathSourceReport::default(),
+            last_page_count: 0,
             closed: false,
         }
     }
@@ -1456,6 +1461,14 @@ impl HybridConverter {
         &self.math_source_report
     }
 
+    /// Total page count of the document the last PDF pass opened.
+    ///
+    /// Zero for non-PDF work or when the source reported no count. Lets the
+    /// ingest pipeline report `page_count` without re-opening the PDF.
+    pub(crate) fn last_page_count(&self) -> usize {
+        self.last_page_count
+    }
+
     // ==================================================================
     // Top-level dispatch
     // ==================================================================
@@ -1537,7 +1550,9 @@ impl HybridConverter {
         // Both reports are documented "for the last conversion run": a warm
         // converter must not carry the previous document's counters.
         self.gate_stats = RenderGateStats::default();
+        self.last_page_count = 0;
         let n_pages = pdf.page_count()?;
+        self.last_page_count = n_pages;
 
         let (attached_jats, embedded_math) = if self.config.math.allow_embedded_sources {
             self.extract_embedded_math_sources(pdf)
@@ -4182,6 +4197,37 @@ mod tests {
         assert!(out.contains("first page"));
         assert!(out.contains("second page"));
         assert!(!out.contains("third page"));
+    }
+
+    #[test]
+    fn last_page_count_reports_total_pages() {
+        // The ingest pipeline reads this instead of re-opening the PDF, so it
+        // must be the document's page count, not the pages processed.
+        let mut conv = HybridConverter::new(
+            ConverterConfig {
+                routing: RoutingOpts {
+                    routing_mode: RoutingMode::Never,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            &temp_dir("page_count"),
+        );
+        assert_eq!(conv.last_page_count(), 0);
+        let mut pdf = FakePdf::new(vec![
+            FakePage::from_text("first page words", "Helvetica"),
+            FakePage::from_text("second page words", "Helvetica"),
+            FakePage::from_text("third page words", "Helvetica"),
+        ]);
+        let n = std::cell::Cell::new(0usize);
+        let hooks = ProgressHooks {
+            should_continue: Box::new(|| n.get() < 1), // stop after page one
+            on_page: Box::new(|_, _| n.set(n.get() + 1)),
+        };
+        conv.convert_pdf_source(&mut pdf, Path::new("/tmp"), &hooks)
+            .unwrap();
+        assert_eq!(n.get(), 1);
+        assert_eq!(conv.last_page_count(), 3);
     }
 
     #[test]
