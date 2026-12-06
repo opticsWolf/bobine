@@ -1527,6 +1527,9 @@ impl HybridConverter {
         hooks: &ProgressHooks<'_>,
     ) -> Result<String> {
         self.math_source_report = MathSourceReport::default();
+        // Both reports are documented "for the last conversion run": a warm
+        // converter must not carry the previous document's counters.
+        self.gate_stats = RenderGateStats::default();
         let n_pages = pdf.page_count()?;
 
         let (attached_jats, embedded_math) = if self.config.math.allow_embedded_sources {
@@ -4019,6 +4022,50 @@ mod tests {
         assert!(matches!(action, crate::render_gate::GateAction::Pass));
         assert_eq!(conv.gate_stats().pages_checked, 0);
         assert_eq!(conv.gate_stats().pages_fired, 0);
+    }
+
+    #[test]
+    fn gate_stats_describe_last_run_only() {
+        // `gate_stats()` is documented "for the last conversion run": a warm
+        // converter must not accumulate across documents (0.10.4). Reference
+        // is a fresh converter converting the same document.
+        let never = || ConverterConfig {
+            routing: RoutingOpts {
+                routing_mode: RoutingMode::Never,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let doc = || FakePdf::new(vec![FakePage::from_text("page words here", "Helvetica")]);
+        let dir = temp_dir("gate_reset");
+
+        let mut reused = HybridConverter::new(never(), &temp_dir("gate_reset_cache"));
+        let mut first = doc();
+        reused
+            .convert_pdf_source(&mut first, &dir, &ProgressHooks::default())
+            .unwrap();
+        // Pretend run one fired hard: nothing of it may survive run two.
+        reused.gate_stats.pages_checked = 9;
+        reused.gate_stats.pages_fired = 4;
+        reused.gate_stats.math_spans_suppressed = 3;
+        reused.gate_stats.math_spans_salvaged = 2;
+
+        let mut second = doc();
+        reused
+            .convert_pdf_source(&mut second, &dir, &ProgressHooks::default())
+            .unwrap();
+
+        let mut fresh = HybridConverter::new(never(), &temp_dir("gate_reset_fresh_cache"));
+        let mut baseline = doc();
+        fresh
+            .convert_pdf_source(&mut baseline, &dir, &ProgressHooks::default())
+            .unwrap();
+
+        let (got, want) = (reused.gate_stats(), fresh.gate_stats());
+        assert_eq!(got.pages_checked, want.pages_checked);
+        assert_eq!(got.pages_fired, want.pages_fired);
+        assert_eq!(got.math_spans_suppressed, want.math_spans_suppressed);
+        assert_eq!(got.math_spans_salvaged, want.math_spans_salvaged);
     }
 
     #[test]
