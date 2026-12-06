@@ -257,3 +257,121 @@ Fix options:
 | CUDA 13 runtime DLLs | `C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v13.3/bin/x64` |
 | cuDNN 9.24 (CUDA 13) DLLs | `C:/Program Files/NVIDIA/CUDNN/v9.24/bin/13.3/x64` |
 | Model cache | `%TEMP%/bobine_test/cache` |
+
+## Baseline for 0.10.4 (pre-0.11 refactor)
+
+Reference numbers for the two conversion paths that open ONNX sessions —
+`full_structure_page_markdown` (`RoutingMode::Auto`, on pages `needs_onnx`
+flags) and `surgical_page_markdown` (`RoutingMode::Surgical`) — taken before
+the 0.11 refactor touches them. These are not targets: the point is that a
+refactor of either function should not quietly move the numbers, and that the
+markdown it produces is pinned by `tests/test_golden_models.rs`.
+
+### Machine
+
+| Component | Value |
+|---|---|
+| CPU | AMD Ryzen 9 5950X (16C/32T) |
+| RAM | 31.9 GB |
+| OS | Windows 11 Pro, build 26300 |
+| Rust | `rustc 1.100.0`, `--release` profile (`opt-level=3`) |
+| ONNX Runtime | 1.30.0 (`~/.venv/Lib/site-packages/onnxruntime/capi/onnxruntime.dll`) |
+| Providers | `CPUExecutionProvider` only — no GPU cell measured |
+| Model cache | `~/.cache/huggingface/hub`, pre-populated (no download during the runs) |
+
+### Method
+
+`examples/baseline_timings.rs` converts one fixture in one routing mode **per
+process** (process isolation is what makes peak RSS attributable to a cell),
+after the mode's fixed model preload:
+
+```bash
+export ORT_DYLIB_PATH=C:/Users/Main/.venv/Lib/site-packages/onnxruntime/capi/onnxruntime.dll
+cargo run --release --example baseline_timings -- 2608.05540 auto   # one cell
+cargo run --release --example baseline_timings                     # whole matrix
+```
+
+Per cell it reports:
+
+- **models (s)** — `OnnxEngine::ensure_models`, i.e. the sessions the routing
+  mode preloads (TexTeller encoder+decoder, plus layout and OCR for Auto).
+- **convert (s)** — `convert_pdf`, including any slot opened lazily
+  mid-document (SLANet / POTATR on the first table region).
+- **ONNX passes** — passes whose session is open when the document finishes,
+  from `HybridConverter::runtime_report()`. A session opens at most once per
+  converter, so this is the model-load count for the document.
+- **peak RSS** — the OS peak working-set counter for the process
+  (`(Get-Process -Id <pid>).PeakWorkingSet64`) read just before exit, so no
+  sampling window is involved.
+
+Fixtures are the ones the golden tests use (`tests/fixtures/`), with the same
+config: images off, code-block detection off.
+
+### Results
+
+Medians of three runs. The two `2608.05540` model cells are single runs (marked
+¹): at 6–17 minutes each they are the steady state, while the short cells are
+dominated by 1.2 GB of TexTeller weights paging in per process (`models` alone
+swung 2.1–4.5 s on `scanned_page`).
+
+| Fixture | Mode | Models (s) | Convert (s) | Total (s) | ONNX passes | Peak RSS (MiB) | Output (bytes) |
+|---|---|---|---|---|---|---|---|
+| `scanned_page` | Never | 0.01 | 0.01 | 0.02 | 0 | 17.7 | 0 |
+| `scanned_page` | Surgical | 2.20 | 2.14 | 4.27 | 4 (encoder, decoder, layout, ocr) | 2063.2 | 299 |
+| `scanned_page` | Auto | 2.72 | 1.06 | 3.85 | 4 (encoder, decoder, layout, ocr) | 2063.5 | 299 |
+| `potatr_table` | Never | 0.01 | 0.00 | 0.01 | 0 | 15.0 | 331 |
+| `potatr_table` | Surgical | 1.98 | 0.00 | 1.98 | 2 (encoder, decoder) | 2062.9 | 331 |
+| `potatr_table` | Auto | 2.81 | 0.00 | 2.81 | 4 (encoder, decoder, layout, ocr) | 2063.1 | 331 |
+| `2608.05540` | Never | 0.00 | 0.22 | 0.22 | 0 | 32.5 | 58,857 |
+| `2608.05540` | Surgical ¹ | 1.93 | 992.41 | 994.34 | 2 (encoder, decoder) | 2062.4 | 85,025 |
+| `2608.05540` | Auto ¹ | 2.56 | 382.72 | 385.29 | 4 (encoder, decoder, layout, ocr) | 2355.5 | 71,768 |
+
+### Findings
+
+- **Never loads nothing.** Zero passes, 15–33 MiB peak: the fast path's cost is
+  document parsing alone (0.22 s for the 5-page arXiv paper against 385 s for
+  Auto). This is the floor any refactor of the model paths is measured from.
+- **The fixed preload is the model modes' real floor.** `potatr_table` never
+  leaves the fast path in either mode — `needs_onnx` does not flag it — yet
+  Auto still pays 2.81 s and four sessions, Surgical 1.98 s and two, to emit
+  bytes identical to the Never golden. Moving that preload behind first use
+  would show up here before anywhere else.
+- **TexTeller dominates peak RSS, not the document.** Every cell that opens the
+  formula model peaks at ~2.06 GiB regardless of fixture (fp32 weights are
+  ~1.19 GB on disk); only Auto on the arXiv paper adds the layout and OCR
+  arenas on top (2.36 GiB). A refactor that grows per-page allocations would
+  move the 2.06 GiB line, not the document-size differences.
+- **Surgical is 2.6× slower than Auto on the math paper** (994 s vs 385 s):
+  per-cluster TexTeller decoding of 61 text-layer formula clusters costs more
+  there than the layout+OCR pass Auto runs. Neither number is a regression on
+  its own — they are simply the two shapes being refactored.
+- **`scanned_page` emits 0 bytes in Never mode** because pdf_oxide dropped its
+  `[OCR REQUIRED]` skipped-page annotation (see `tests/fixtures/SOURCES.md`) —
+  which is exactly why the model-routing modes need goldens of their own.
+- **No cell loaded SLANet or POTATR.** `ONNX passes` tops out at four
+  (encoder, decoder, layout, ocr): in these modes neither fixture reaches a
+  table region. Auto/Surgical table routing stays pinned by
+  `test_potatr_parity::potatr_routing_matches_golden_on_clean_table`
+  (`RoutingMode::Always`) instead.
+
+### Goldens recorded with this baseline
+
+`tests/test_golden_models.rs` pins the markdown of the six cells above that run
+a converter (both modes × all three fixtures), under `tests/golden/models/`:
+
+| Golden | Bytes | What it pins |
+|---|---|---|
+| `scanned_page.auto.golden.md` | 300 | scanned page → layout + OCR |
+| `scanned_page.surgical.golden.md` | 300 | scanned page → full pipeline from the surgical branch |
+| `potatr_table.auto.golden.md` | 331 | Auto staying on the fast path |
+| `potatr_table.surgical.golden.md` | 331 | Surgical staying on the fast path |
+| `2608.05540.auto.golden.md` | 71,768 | 243 display formulas through layout + OCR + TexTeller |
+| `2608.05540.surgical.golden.md` | 85,026 | 61 display formulas spliced in from TexTeller |
+
+Recorded on Windows; no `.linux.golden.md` variants exist (the test reads one
+when present, so a divergent Linux run can add its own). Two consecutive
+verification runs after recording matched byte-for-byte (1790 s and 1778 s for
+the pair of tests), so the OCR and TexTeller output is reproducible on this
+machine. The tests skip — never fail — when `ORT_DYLIB_PATH` is unset or the
+model cache cannot supply the weights, and re-record with
+`BOBINE_UPDATE_GOLDENS=1`.
