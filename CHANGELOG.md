@@ -1,5 +1,43 @@
 # Changelog — bobine
 
+## 0.10.4 — 2026-12-06
+
+Bug fixes and additive diagnostics; no breaking API change and no change to
+the Markdown any document produces.
+
+- **Behaviour change: folder ingest picks up JATS articles.** `convert()`
+  always routed `.xml`/`.jats` to the JATS converter, but `is_supported()` —
+  the filter folder ingest uses — ignored both extensions, so a folder of
+  JATS articles ingested as nothing. `is_supported()` now accepts an
+  `.xml`/`.jats` file when its root element is `<article>`; other XML (config
+  files, feeds) and files over the 256 MiB input limit are still skipped, so
+  they do not turn into ingest errors. `SUPPORTED_EXTENSIONS` is unchanged
+  and now documents that `is_supported()` is authoritative.
+- **`gate_stats()` describes the last run only.** The render-gate counters
+  were never reset, so a warm converter reported totals across every
+  document it had converted. They now reset at the start of each PDF pass,
+  like `math_source_report()`.
+- **`HybridConverter::last_report()` → `ConversionReport`.** New, additive:
+  `status` (`Success`, `PartialSuccess`, `Cancelled`), `pages_total`,
+  `pages_done`, pages per path (`pages_fast`, `pages_surgical`,
+  `pages_full_structure`) and per-page `issues` (`ModelFallback`,
+  `StructuredMathUnreadable`, `ImageExtraction`, `Cancelled`). A page whose
+  ONNX pass failed still falls back to the fast path and logs a warning, and
+  now also records an issue, so callers can tell a degraded or cancelled run
+  from a clean one. The new types are `#[non_exhaustive]` and serialize with
+  serde. Return types of `convert*` are unchanged.
+- **Python: `HybridConverter.gate_stats()` and `last_report()`**, both
+  returning dicts; the stub gains both.
+- **Ingest parses each PDF once.** `ingest_document` re-opened the PDF after
+  conversion just to read its page count; it now reuses the count from the
+  conversion pass.
+- **Internal:** one private routing decision now backs `convert()`,
+  `convert_to_markdown_with()` and `is_supported()`.
+- **Tests:** `tests/test_golden_models.rs` pins Auto and Surgical output for
+  three fixtures (opt-in with `--ignored`, needs ONNX Runtime and the model
+  cache, ~30 min) and fails if a page silently falls back from ONNX. A
+  pre-refactor timing and memory baseline is in `docs/benchmarks.md`.
+
 ## 0.10.3 — 2026-12-05
 
 - **Accept embroider 0.17.** The dependency widens to `embroider = ">=0.15,
