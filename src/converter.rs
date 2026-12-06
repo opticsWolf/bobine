@@ -4224,7 +4224,7 @@ mod tests {
             should_continue: Box::new(|| n.get() < 1), // stop after page one
             on_page: Box::new(|_, _| n.set(n.get() + 1)),
         };
-        conv.convert_pdf_source(&mut pdf, Path::new("/tmp"), &hooks)
+        conv.convert_pdf_source(&mut pdf, &temp_dir("page_count_work"), &hooks)
             .unwrap();
         assert_eq!(n.get(), 1);
         assert_eq!(conv.last_page_count(), 3);

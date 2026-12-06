@@ -56,6 +56,11 @@ pub fn is_supported(path: &Path) -> bool {
         return true;
     }
     if matches!(route_for(path), Route::Jats) {
+        // Size before content: the converter would refuse an oversized file
+        // anyway, so don't read hundreds of MiB just to sniff a root element.
+        if crate::input_limits::ensure_input_file_size(path).is_err() {
+            return false;
+        }
         return std::fs::read_to_string(path)
             .map(|xml| looks_like_jats_article(&xml))
             .unwrap_or(false);
