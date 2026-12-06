@@ -558,6 +558,49 @@ impl PyHybridConverter {
         Ok(out)
     }
 
+    /// Render-health gate counters for the last conversion run.
+    ///
+    /// Keys: `pages_checked`, `pages_fired`, `math_spans_suppressed`,
+    /// `math_spans_salvaged`. Reset at the start of every run.
+    fn gate_stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, pyo3::types::PyDict>> {
+        let stats = self.inner.gate_stats();
+        let out = pyo3::types::PyDict::new(py);
+        out.set_item("pages_checked", stats.pages_checked)?;
+        out.set_item("pages_fired", stats.pages_fired)?;
+        out.set_item("math_spans_suppressed", stats.math_spans_suppressed)?;
+        out.set_item("math_spans_salvaged", stats.math_spans_salvaged)?;
+        Ok(out)
+    }
+
+    /// What the last conversion run did: status, page counters, issues.
+    ///
+    /// `status` is `"success"`, `"partial_success"` or `"cancelled"`; `pages_*`
+    /// are ints; `issues` is a list of `{"page", "kind", "message"}` where
+    /// `kind` is `"model_fallback"`, `"structured_math_unreadable"`,
+    /// `"image_extraction"` or `"cancelled"`. A non-PDF run reports
+    /// `"success"` with zero pages.
+    fn last_report<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, pyo3::types::PyDict>> {
+        let report = self.inner.last_report();
+        let out = pyo3::types::PyDict::new(py);
+        out.set_item("status", report.status.as_str())?;
+        out.set_item("pages_total", report.pages_total)?;
+        out.set_item("pages_done", report.pages_done)?;
+        out.set_item("pages_fast", report.pages_fast)?;
+        out.set_item("pages_surgical", report.pages_surgical)?;
+        out.set_item("pages_full_structure", report.pages_full_structure)?;
+        let mut issues: Vec<Bound<'py, pyo3::types::PyDict>> =
+            Vec::with_capacity(report.issues.len());
+        for issue in &report.issues {
+            let d = pyo3::types::PyDict::new(py);
+            d.set_item("page", issue.page)?;
+            d.set_item("kind", issue.kind.as_str())?;
+            d.set_item("message", &issue.message)?;
+            issues.push(d);
+        }
+        out.set_item("issues", pyo3::types::PyList::new(py, issues)?)?;
+        Ok(out)
+    }
+
     fn convert(&mut self, input: &str, work_dir: &str) -> PyResult<String> {
         self.inner
             .convert(std::path::Path::new(input), std::path::Path::new(work_dir))
