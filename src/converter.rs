@@ -18,6 +18,7 @@ use crate::rapid_layout::LayoutRegion;
 use crate::render_gate::{
     GateAction, RenderGateStats, gate_tokens, render_gate_decision, version_in_scope, word_jaccard,
 };
+use crate::report::{ConversionReport, IssueKind, PageIssue, RunStatus};
 
 /// Progress / cancellation hooks for long-running conversions.
 ///
@@ -1317,6 +1318,17 @@ pub(crate) fn route_for(path: &Path) -> Route {
     }
 }
 
+/// Which path produced a page (0.10.4 report detail).
+///
+/// Private: the public vocabulary is [`crate::report::ConversionReport`]'s
+/// three counters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PagePath {
+    Fast,
+    Surgical,
+    FullStructure,
+}
+
 pub struct HybridConverter {
     #[allow(dead_code)]
     pub config: ConverterConfig,
@@ -1331,6 +1343,11 @@ pub struct HybridConverter {
     /// any pass, or when the source could not report one). Private: the
     /// pipeline reads it instead of opening the PDF a second time.
     last_page_count: usize,
+    /// Diagnostics for the last conversion run (0.10.4), read through
+    /// [`HybridConverter::last_report`]. Reset per run; a run that attaches a
+    /// JATS document and returns early reports `Success` with every page
+    /// done and no path counters.
+    last_report: ConversionReport,
     /// Set by [`HybridConverter::close`]; a closed converter refuses work.
     closed: bool,
 }
@@ -1344,6 +1361,7 @@ impl HybridConverter {
             gate_stats: RenderGateStats::default(),
             math_source_report: MathSourceReport::default(),
             last_page_count: 0,
+            last_report: ConversionReport::default(),
             closed: false,
         }
     }
@@ -1461,6 +1479,17 @@ impl HybridConverter {
         &self.math_source_report
     }
 
+    /// What the last conversion run did: status, page counters, page issues.
+    ///
+    /// Answers "did this run degrade, and where": a partial conversion, a
+    /// cancelled one, or pages that fell back from ONNX. Always populated —
+    /// a non-PDF run reports [`RunStatus::Success`] with zero pages — and
+    /// reset at the start of every run, so a warm converter describes its
+    /// most recent document only.
+    pub fn last_report(&self) -> &ConversionReport {
+        &self.last_report
+    }
+
     /// Total page count of the document the last PDF pass opened.
     ///
     /// Zero for non-PDF work or when the source reported no count. Lets the
@@ -1490,6 +1519,8 @@ impl HybridConverter {
         work_dir: &Path,
         hooks: &ProgressHooks<'_>,
     ) -> Result<String> {
+        // Covers every format: a non-PDF run reports Success with zero pages.
+        self.last_report = ConversionReport::default();
         match route_for(path) {
             Route::Pdf => self.convert_pdf_with(path, work_dir, hooks),
             Route::Office => self.convert_office_staged(path, work_dir),
@@ -1547,12 +1578,14 @@ impl HybridConverter {
         hooks: &ProgressHooks<'_>,
     ) -> Result<String> {
         self.math_source_report = MathSourceReport::default();
-        // Both reports are documented "for the last conversion run": a warm
-        // converter must not carry the previous document's counters.
+        // Every report here is documented "for the last conversion run": a
+        // warm converter must not carry the previous document's counters.
         self.gate_stats = RenderGateStats::default();
+        self.last_report = ConversionReport::default();
         self.last_page_count = 0;
         let n_pages = pdf.page_count()?;
         self.last_page_count = n_pages;
+        self.last_report.pages_total = n_pages;
 
         let (attached_jats, embedded_math) = if self.config.math.allow_embedded_sources {
             self.extract_embedded_math_sources(pdf)
@@ -1560,6 +1593,9 @@ impl HybridConverter {
             (None, Vec::new())
         };
         if let Some(markdown) = attached_jats {
+            // The document's own JATS carried the text: every page is done,
+            // no per-page path ran, and nothing degraded.
+            self.last_report.pages_done = n_pages;
             return Ok(if self.config.text.promote_title {
                 promote_document_title(&markdown)
             } else {
@@ -1573,6 +1609,12 @@ impl HybridConverter {
         for i in 0..n_pages {
             if !(hooks.should_continue)() {
                 info!("conversion cancelled at page {} of {}", i + 1, n_pages);
+                self.last_report.status = RunStatus::Cancelled;
+                self.last_report.issues.push(PageIssue::new(
+                    i,
+                    IssueKind::Cancelled,
+                    format!("cancelled at page {} of {}", i + 1, n_pages),
+                ));
                 break;
             }
             (hooks.on_page)(i, n_pages);
@@ -1602,13 +1644,18 @@ impl HybridConverter {
                     }
                     Err(e) => {
                         warn!("image extraction failed on page {}: {e}", i + 1);
+                        self.last_report.issues.push(PageIssue::new(
+                            i,
+                            IssueKind::ImageExtraction,
+                            e.to_string(),
+                        ));
                         Vec::new()
                     }
                 }
             } else {
                 Vec::new()
             };
-            let page_md = self.route_page(pdf, i, work_dir, &assets)?;
+            let (page_md, path) = self.route_page(pdf, i, work_dir, &assets)?;
             let final_md = if self.config.render.extract_images
                 && self.config.render.append_unreferenced_images
             {
@@ -1617,6 +1664,12 @@ impl HybridConverter {
                 page_md
             };
             blocks.push(final_md);
+            match path {
+                PagePath::Fast => self.last_report.pages_fast += 1,
+                PagePath::Surgical => self.last_report.pages_surgical += 1,
+                PagePath::FullStructure => self.last_report.pages_full_structure += 1,
+            }
+            self.last_report.pages_done += 1;
         }
 
         let mut joined = blocks.join("\n\n---\n\n");
@@ -1626,11 +1679,42 @@ impl HybridConverter {
             }
             joined.push_str(&embedded_math.join("\n\n"));
         }
+        self.finish_report();
         Ok(if self.config.text.promote_title {
             promote_document_title(&joined)
         } else {
             joined
         })
+    }
+
+    /// Settle the per-run report once every page is done.
+    ///
+    /// A cancelled run keeps `Cancelled`; otherwise any degraded page makes
+    /// the run `PartialSuccess`. Every finished page must have been counted
+    /// on exactly one path.
+    fn finish_report(&mut self) {
+        debug_assert_eq!(
+            self.last_report.pages_fast
+                + self.last_report.pages_surgical
+                + self.last_report.pages_full_structure,
+            self.last_report.pages_done,
+            "each finished page is counted on exactly one path"
+        );
+        if self.last_report.status != RunStatus::Cancelled {
+            let degraded = self.last_report.issues.iter().any(|issue| {
+                matches!(
+                    issue.kind,
+                    IssueKind::ModelFallback
+                        | IssueKind::ImageExtraction
+                        | IssueKind::StructuredMathUnreadable
+                )
+            });
+            self.last_report.status = if degraded {
+                RunStatus::PartialSuccess
+            } else {
+                RunStatus::Success
+            };
+        }
     }
 
     fn extract_embedded_math_sources<S: PdfSource>(
@@ -1861,8 +1945,8 @@ impl HybridConverter {
         index: usize,
         work_dir: &Path,
         assets: &[EmbeddedAsset],
-    ) -> Result<String> {
-        let md = self.route_page_inner(pdf, index, work_dir, assets)?;
+    ) -> Result<(String, PagePath)> {
+        let (md, path) = self.route_page_inner(pdf, index, work_dir, assets)?;
         // Pattern-based section-heading promotion runs on every mode's output
         // (font heuristics miss numbered sections in all of them).
         let md = if self.config.text.promote_headings {
@@ -1870,29 +1954,37 @@ impl HybridConverter {
         } else {
             md
         };
-        // Code-block detection is a pure char scan — no ONNX needed.
+        // Code-block detection is a pure char scan — no ONNX needed. It only
+        // appends to the page the path above produced, so the path is kept.
         if self.config.text.detect_code_blocks {
             let mut md = md;
             for block in wrap_code_blocks(pdf, index) {
                 md.push_str("\n\n");
                 md.push_str(&block);
             }
-            return Ok(md);
+            return Ok((md, path));
         }
-        Ok(md)
+        Ok((md, path))
     }
 
+    /// Body of [`Self::route_page`]: pick the page's converter path.
+    ///
+    /// Returns the markdown and which path produced it, so the run report can
+    /// say how much of the document took the expensive route.
     fn route_page_inner(
         &mut self,
         pdf: &mut dyn PdfSource,
         index: usize,
         work_dir: &Path,
         assets: &[EmbeddedAsset],
-    ) -> Result<String> {
+    ) -> Result<(String, PagePath)> {
         let structured = self.structured_math_for_page(pdf, index);
         if !self.config.routing.use_onnx || self.config.routing.routing_mode == RoutingMode::Never {
             let md = self.fast_markdown_placed(pdf, index, work_dir, assets)?;
-            return Ok(self.merge_structured_math(pdf, index, md, &structured));
+            return Ok((
+                self.merge_structured_math(pdf, index, md, &structured),
+                PagePath::Fast,
+            ));
         }
 
         if self.config.routing.routing_mode == RoutingMode::Surgical {
@@ -1901,21 +1993,37 @@ impl HybridConverter {
                 match self.full_structure_page_markdown(pdf, index, work_dir, assets, &structured) {
                     Ok(Some(md)) if !md.trim().is_empty() => {
                         info!("page {}: scanned → ONNX layout+OCR", index + 1);
-                        return Ok(self.merge_structured_math(pdf, index, md, &structured));
+                        return Ok((
+                            self.merge_structured_math(pdf, index, md, &structured),
+                            PagePath::FullStructure,
+                        ));
                     }
-                    Err(e) => warn!(
-                        "page {}: ONNX full-structure failed ({}); falling back to fast path",
-                        index + 1,
-                        e
-                    ),
+                    Err(e) => {
+                        warn!(
+                            "page {}: ONNX full-structure failed ({}); falling back to fast path",
+                            index + 1,
+                            e
+                        );
+                        self.last_report.issues.push(PageIssue::new(
+                            index,
+                            IssueKind::ModelFallback,
+                            e.to_string(),
+                        ));
+                    }
                     _ => {}
                 }
                 let md = self.fast_markdown_placed(pdf, index, work_dir, assets)?;
-                return Ok(self.merge_structured_math(pdf, index, md, &structured));
+                return Ok((
+                    self.merge_structured_math(pdf, index, md, &structured),
+                    PagePath::Fast,
+                ));
             }
             let md = self.surgical_page_markdown(pdf, index, work_dir, &structured)?;
             let md = interleave_images(pdf, index, &self.config.render, &md, work_dir, assets);
-            return Ok(self.merge_structured_math(pdf, index, md, &structured));
+            return Ok((
+                self.merge_structured_math(pdf, index, md, &structured),
+                PagePath::Surgical,
+            ));
         }
 
         // AUTO / ALWAYS
@@ -1923,19 +2031,32 @@ impl HybridConverter {
             match self.full_structure_page_markdown(pdf, index, work_dir, assets, &structured) {
                 Ok(Some(md)) if !md.trim().is_empty() => {
                     info!("page {} → ONNX layout+OCR", index + 1);
-                    return Ok(self.merge_structured_math(pdf, index, md, &structured));
+                    return Ok((
+                        self.merge_structured_math(pdf, index, md, &structured),
+                        PagePath::FullStructure,
+                    ));
                 }
-                Err(e) => tracing::warn!(
-                    "page {}: ONNX full-structure failed ({}); falling back to fast path",
-                    index + 1,
-                    e
-                ),
+                Err(e) => {
+                    warn!(
+                        "page {}: ONNX full-structure failed ({}); falling back to fast path",
+                        index + 1,
+                        e
+                    );
+                    self.last_report.issues.push(PageIssue::new(
+                        index,
+                        IssueKind::ModelFallback,
+                        e.to_string(),
+                    ));
+                }
                 _ => {}
             }
         }
 
         let md = self.fast_markdown_placed(pdf, index, work_dir, assets)?;
-        Ok(self.merge_structured_math(pdf, index, md, &structured))
+        Ok((
+            self.merge_structured_math(pdf, index, md, &structured),
+            PagePath::Fast,
+        ))
     }
 
     fn structured_math_for_page(&mut self, pdf: &mut dyn PdfSource, index: usize) -> Vec<MathSpan> {
@@ -1953,6 +2074,13 @@ impl HybridConverter {
                 self.math_source_report.warnings.push(format!(
                     "page {} tagged math could not be read: {error}",
                     index + 1
+                ));
+                // Logged and swallowed otherwise: the page converts, its
+                // tagged math does not.
+                self.last_report.issues.push(PageIssue::new(
+                    index,
+                    IssueKind::StructuredMathUnreadable,
+                    error.to_string(),
                 ));
                 return Vec::new();
             }
@@ -4228,6 +4356,140 @@ mod tests {
             .unwrap();
         assert_eq!(n.get(), 1);
         assert_eq!(conv.last_page_count(), 3);
+    }
+
+    // ==================================================================
+    // ConversionReport (0.10.4)
+    // ==================================================================
+
+    fn never_config() -> ConverterConfig {
+        ConverterConfig {
+            routing: RoutingOpts {
+                routing_mode: RoutingMode::Never,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    fn page_words(words: &str) -> FakePage {
+        FakePage::from_text(words, "Helvetica")
+    }
+
+    #[test]
+    fn report_describes_a_clean_never_run() {
+        let mut conv = HybridConverter::new(never_config(), &temp_dir("report_clean_cache"));
+        let mut pdf = FakePdf::new(vec![
+            page_words("first page words"),
+            page_words("second page words"),
+            page_words("third page words"),
+        ]);
+        conv.convert_pdf_source(
+            &mut pdf,
+            &temp_dir("report_clean"),
+            &ProgressHooks::default(),
+        )
+        .unwrap();
+
+        let report = conv.last_report();
+        assert_eq!(report.status, RunStatus::Success);
+        assert_eq!(report.pages_total, 3);
+        assert_eq!(report.pages_done, 3);
+        assert_eq!(report.pages_fast, 3);
+        assert_eq!(report.pages_surgical, 0);
+        assert_eq!(report.pages_full_structure, 0);
+        assert!(report.issues.is_empty(), "{:?}", report.issues);
+    }
+
+    #[test]
+    fn report_marks_a_cancelled_run() {
+        let mut conv = HybridConverter::new(never_config(), &temp_dir("report_cancel_cache"));
+        let mut pdf = FakePdf::new(vec![
+            page_words("first page words"),
+            page_words("second page words"),
+            page_words("third page words"),
+        ]);
+        let n = std::cell::Cell::new(0usize);
+        let hooks = ProgressHooks {
+            should_continue: Box::new(|| n.get() < 1), // stop after page one
+            on_page: Box::new(|_, _| n.set(n.get() + 1)),
+        };
+        conv.convert_pdf_source(&mut pdf, &temp_dir("report_cancel"), &hooks)
+            .unwrap();
+
+        let report = conv.last_report();
+        assert_eq!(report.status, RunStatus::Cancelled);
+        assert_eq!(report.pages_total, 3);
+        assert_eq!(report.pages_done, 1);
+        assert_eq!(report.pages_fast, 1);
+        assert_eq!(report.issues.len(), 1, "{:?}", report.issues);
+        assert_eq!(report.issues[0].page, 1);
+        assert_eq!(report.issues[0].kind, IssueKind::Cancelled);
+        assert!(
+            report.issues[0].message.contains("page 2 of 3"),
+            "{}",
+            report.issues[0].message
+        );
+    }
+
+    #[test]
+    fn report_resets_between_runs() {
+        // A warm converter describes its most recent document only.
+        let mut conv = HybridConverter::new(never_config(), &temp_dir("report_reset_cache"));
+        let dir = temp_dir("report_reset");
+
+        let mut cancelled_pdf = FakePdf::new(vec![
+            page_words("first page words"),
+            page_words("second page words"),
+        ]);
+        let n = std::cell::Cell::new(0usize);
+        let hooks = ProgressHooks {
+            should_continue: Box::new(|| n.get() < 1),
+            on_page: Box::new(|_, _| n.set(n.get() + 1)),
+        };
+        conv.convert_pdf_source(&mut cancelled_pdf, &dir, &hooks)
+            .unwrap();
+        assert_eq!(conv.last_report().status, RunStatus::Cancelled);
+        assert_eq!(conv.last_report().issues.len(), 1);
+
+        let mut clean_pdf = FakePdf::new(vec![page_words("only page")]);
+        conv.convert_pdf_source(&mut clean_pdf, &dir, &ProgressHooks::default())
+            .unwrap();
+
+        let report = conv.last_report();
+        assert_eq!(report.status, RunStatus::Success);
+        assert_eq!(report.pages_total, 1);
+        assert_eq!(report.pages_done, 1);
+        assert_eq!(report.pages_fast, 1);
+        assert!(report.issues.is_empty(), "{:?}", report.issues);
+    }
+
+    #[test]
+    fn report_marks_image_extraction_failure() {
+        // A file where the per-page image directory belongs makes extraction
+        // fail while the page itself still converts.
+        let mut conv = HybridConverter::new(never_config(), &temp_dir("report_image_cache"));
+        let dir = temp_dir("report_image");
+        let image_dir = dir.join(&conv.config.render.image_output_dir);
+        let blocker = image_dir.join("p0");
+        std::fs::create_dir_all(&image_dir).unwrap();
+        std::fs::write(&blocker, b"not a directory").unwrap();
+
+        let page =
+            page_words("page with a picture").with_image(image::DynamicImage::new_rgb8(4, 4));
+        let mut pdf = FakePdf::new(vec![page]);
+        let md = conv
+            .convert_pdf_source(&mut pdf, &dir, &ProgressHooks::default())
+            .unwrap();
+        assert!(md.contains("page with a picture"), "{md}");
+
+        let report = conv.last_report();
+        assert_eq!(report.status, RunStatus::PartialSuccess);
+        assert_eq!(report.pages_done, 1);
+        assert_eq!(report.pages_fast, 1);
+        assert_eq!(report.issues.len(), 1, "{:?}", report.issues);
+        assert_eq!(report.issues[0].page, 0);
+        assert_eq!(report.issues[0].kind, IssueKind::ImageExtraction);
     }
 
     #[test]
