@@ -626,6 +626,39 @@ impl PyHybridConverter {
             .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
     }
 
+    /// Convert an in-memory document (0.11, rung 2).
+    ///
+    /// `name` is the extension hint and the `<stem>.md` name JATS stages under
+    /// `work_dir`; JATS and text convert from bytes today, every other format
+    /// raises (pass a path). Same size limit and phase events as the file
+    /// routes.
+    #[pyo3(signature = (name, data, work_dir, on_phase=None))]
+    fn convert_bytes<'py>(
+        &mut self,
+        py: Python<'py>,
+        name: &str,
+        data: &Bound<'py, pyo3::types::PyBytes>,
+        work_dir: &str,
+        on_phase: Option<Bound<'py, PyAny>>,
+    ) -> PyResult<String> {
+        let _ = py;
+        let cbs = PyCallbacks {
+            lint: None,
+            should_continue: None,
+            on_page: None,
+            on_phase,
+        };
+        let hooks = hooks_from(&cbs);
+        self.inner
+            .convert_bytes(
+                name,
+                data.as_bytes(),
+                std::path::Path::new(work_dir),
+                &hooks,
+            )
+            .map_err(to_py_err)
+    }
+
     #[pyo3(signature = (path, work_dir, on_phase=None))]
     fn convert_pdf<'py>(
         &mut self,
@@ -805,6 +838,19 @@ impl PyJatsDocument {
             self.inner.title, self.inner.n_formulas, self.inner.n_figures, self.inner.n_tables
         )
     }
+}
+
+/// Which parser a file gets (0.11, rung 2).
+///
+/// The same decision `convert()` makes: content first (`%PDF-` magic, ZIP or
+/// OLE2 container, JATS `<article>` root), extension as the tie-breaker. The
+/// snake_case names are `pdf`, `docx`, `xlsx`, `pptx`, `doc`, `xls`, `ppt`,
+/// `jats`, `text`. Raises on a binary file or an unnamed container.
+#[pyfunction(name = "detect_format")]
+fn detect_format_py(path: &str) -> PyResult<String> {
+    let format =
+        crate::format::InputFormat::detect(std::path::Path::new(path)).map_err(to_py_err)?;
+    Ok(format.as_str().to_string())
 }
 
 /// JATS XML (publisher full text) -> Markdown. Formulas via MathML,
@@ -1215,6 +1261,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyExcelDocument>()?;
     m.add_function(wrap_pyfunction!(convert_excel, m)?)?;
     m.add_function(wrap_pyfunction!(convert_jats, m)?)?;
+    m.add_function(wrap_pyfunction!(detect_format_py, m)?)?;
     m.add_class::<PyJatsDocument>()?;
     m.add_function(wrap_pyfunction!(ingest_document, m)?)?;
     m.add_function(wrap_pyfunction!(convert_directory, m)?)?;

@@ -219,6 +219,22 @@ class HybridConverter:
         work_dir: str,
         on_phase: Optional[PhaseCallback] = None,
     ) -> str: ...
+    def convert_bytes(
+        self,
+        name: str,
+        data: bytes,
+        work_dir: str,
+        on_phase: Optional[PhaseCallback] = None,
+    ) -> str:
+        '''Convert an in-memory document (0.11).
+
+        `name` supplies the extension hint and the `<stem>.md` name JATS
+        stages under `work_dir`; `data` is the whole source, under the same
+        256 MiB limit as a file. JATS and text convert from bytes today;
+        every other format raises (`pass a path` instead). Emits the same
+        `source` / `assemble` phase pairs as the file routes.
+        '''
+        ...
     def recognize_formula(self, image_path: str) -> Optional[str]: ...
     def convert_jats(self, path: str, work_dir: str) -> JatsDocument: ...
     def ingest_document(
@@ -309,6 +325,17 @@ def convert_jats(
     work_dir: str,
     config: Optional[ConverterConfig] = None,
 ) -> JatsDocument: ...
+
+def detect_format(path: str) -> str:
+    '''Which parser `path` gets (0.11): ``"pdf"``, ``"docx"``, ``"xlsx"``,
+    ``"pptx"``, ``"doc"``, ``"xls"``, ``"ppt"``, ``"jats"`` or ``"text"``.
+
+    Content first — ``%PDF-`` magic, a ZIP or OLE2 container, a JATS
+    ``<article>`` root — with the extension as tie-breaker. Raises on a
+    binary file or a container no extension names; the same decision
+    ``HybridConverter.convert`` makes.
+    '''
+    ...
 
 LintCallback = Callable[[str], Optional[Tuple[bool, str]]]
 
