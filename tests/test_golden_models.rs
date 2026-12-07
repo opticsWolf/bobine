@@ -27,10 +27,7 @@
 
 use std::path::{Path, PathBuf};
 
-use bobine::{
-    BobineError, ConverterConfig, HybridConverter, IssueKind, RenderOpts, RoutingMode, RoutingOpts,
-    TextOpts,
-};
+use bobine::{BobineError, ConverterConfig, HybridConverter, IssueKind, RoutingMode, TextOpts};
 
 /// The model-routing corpus: one scanned raster (no text layer → layout+OCR),
 /// one born-digital table (Auto routes it to the fast path, so its golden
@@ -121,24 +118,13 @@ fn is_model_load_error(err: &BobineError) -> bool {
 }
 
 fn mode_config(mode: RoutingMode) -> ConverterConfig {
-    ConverterConfig {
-        routing: RoutingOpts {
-            routing_mode: mode,
-            ..Default::default()
-        },
-        // Mirrors `test_golden`: no image extraction (goldens stay free of
-        // asset paths) and no code-block detection (a pure char scan that
-        // would blur what the model path owns).
-        render: RenderOpts {
-            extract_images: false,
-            ..Default::default()
-        },
-        text: TextOpts {
-            detect_code_blocks: false,
-            ..Default::default()
-        },
-        ..Default::default()
-    }
+    // Mirrors `test_golden`: no image extraction (goldens stay free of
+    // asset paths) and no code-block detection (a pure char scan that
+    // would blur what the model path owns).
+    ConverterConfig::default()
+        .with_routing_mode(mode)
+        .with_extract_images(false)
+        .with_text(TextOpts::default().with_detect_code_blocks(false))
 }
 
 enum Outcome {

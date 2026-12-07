@@ -48,6 +48,27 @@ fn default_max_struct_nodes() -> usize {
     10_000
 }
 
+/// Builder setters for one config group.
+///
+/// Every public field gets a consuming `with_<field>` setter, so a caller in
+/// another crate can configure these `#[non_exhaustive]` structs without a
+/// struct literal. The invocation after each struct lists its fields; keep the
+/// two in sync (a field without an entry simply has no setter — the field
+/// stays writable, since the fields remain `pub`).
+macro_rules! config_setters {
+    ($ty:ty { $($method:ident => $field:ident : $field_ty:ty),* $(,)? }) => {
+        impl $ty {
+            $(
+                #[doc = concat!("Builder form of `", stringify!($field), "`: sets the field and returns `self`.")]
+                pub fn $method(mut self, $field: $field_ty) -> Self {
+                    self.$field = $field;
+                    self
+                }
+            )*
+        }
+    };
+}
+
 /// Controls how pages are routed between fast (pdf_oxide) and ONNX paths.
 ///
 /// Cost ladder: `Never` (no models) < `Surgical` (TexTeller only) < `Auto`
@@ -118,6 +139,7 @@ pub enum ModelQuantization {
 
 /// Page-routing knobs: which pages take the ONNX heavy path.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct RoutingOpts {
     /// Whether ONNX models are loaded at all.
     pub use_onnx: bool,
@@ -126,12 +148,18 @@ pub struct RoutingOpts {
     pub routing_mode: RoutingMode,
 }
 
+config_setters!(RoutingOpts {
+    with_use_onnx => use_onnx: bool,
+    with_routing_mode => routing_mode: RoutingMode,
+});
+
 /// ONNX Runtime execution-provider selection, with per-model overrides.
 ///
 /// Layout/OCR slots auto-enable CUDA when the loaded library registers it
 /// (measured 12.3x / 3.6x); the table slot stays CPU-pinned unless
 /// overridden (SLANet measures 2-9x slower on CUDA).
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ProviderOpts {
     /// ONNX Runtime execution providers e.g. ["CPUExecutionProvider"].
     /// Requesting an accelerator the loaded ORT library lacks degrades
@@ -176,6 +204,16 @@ pub struct ProviderOpts {
     #[serde(default)]
     pub potatr_ort_providers: Option<Vec<String>>,
 }
+
+config_setters!(ProviderOpts {
+    with_ort_providers => ort_providers: Vec<String>,
+    with_encoder_ort_providers => encoder_ort_providers: Option<Vec<String>>,
+    with_decoder_ort_providers => decoder_ort_providers: Option<Vec<String>>,
+    with_layout_ort_providers => layout_ort_providers: Option<Vec<String>>,
+    with_ocr_ort_providers => ocr_ort_providers: Option<Vec<String>>,
+    with_table_ort_providers => table_ort_providers: Option<Vec<String>>,
+    with_potatr_ort_providers => potatr_ort_providers: Option<Vec<String>>,
+});
 
 /// Which device a pass should run on.
 ///
@@ -292,6 +330,7 @@ impl Precision {
 /// The vocabulary pair, flattened into [`ConverterConfig`] like every other
 /// group (config files stay flat).
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct RuntimeOpts {
     /// Where each pass runs (`auto` / `cpu` / `cuda`).
     #[serde(default)]
@@ -300,6 +339,11 @@ pub struct RuntimeOpts {
     #[serde(default)]
     pub precision: Precision,
 }
+
+config_setters!(RuntimeOpts {
+    with_device => device: Device,
+    with_precision => precision: Precision,
+});
 
 impl Default for RuntimeOpts {
     fn default() -> Self {
@@ -323,6 +367,7 @@ pub enum ImageMode {
 
 /// Render / asset-staging knobs.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct RenderOpts {
     /// Extract embedded images from pages.
     pub extract_images: bool,
@@ -365,6 +410,18 @@ pub struct RenderOpts {
     pub preserve_layout: bool,
 }
 
+config_setters!(RenderOpts {
+    with_extract_images => extract_images: bool,
+    with_append_unreferenced_images => append_unreferenced_images: bool,
+    with_render_dpi => render_dpi: u32,
+    with_formula_dpi => formula_dpi: u32,
+    with_min_figure_area_pts => min_figure_area_pts: f64,
+    with_image_output_dir => image_output_dir: String,
+    with_image_mode => image_mode: ImageMode,
+    with_max_embed_bytes => max_embed_bytes: usize,
+    with_preserve_layout => preserve_layout: bool,
+});
+
 /// Which table-structure backend to use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -380,6 +437,7 @@ pub enum TableBackend {
 }
 /// Model-selection knobs (weights, backends, language).
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ModelOpts {
     /// Formula recognition backend.
     pub formula_backend: FormulaBackend,
@@ -423,6 +481,18 @@ pub struct ModelOpts {
     pub potatr_min_text_fill: f32,
 }
 
+config_setters!(ModelOpts {
+    with_formula_backend => formula_backend: FormulaBackend,
+    with_model_precision => model_precision: ModelPrecision,
+    with_model_quantization => model_quantization: ModelQuantization,
+    with_ocr_lang => ocr_lang: String,
+    with_table_backend => table_backend: TableBackend,
+    with_potatr_node_threshold => potatr_node_threshold: f32,
+    with_potatr_edge_threshold => potatr_edge_threshold: f32,
+    with_potatr_suppress_iou => potatr_suppress_iou: f32,
+    with_potatr_min_text_fill => potatr_min_text_fill: f32,
+});
+
 /// Render-health gate knobs (Option C, `docs/cid_render_blocker.md` §2).
 ///
 /// Temporary shim for the pdf_oxide CID-renderer defect (upstream #3098):
@@ -434,6 +504,7 @@ pub struct ModelOpts {
 /// `render_gate_enabled`. Math handling is suppression-first: TexTeller
 /// spans on fired pages are dropped, with opt-in inline salvage.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct RenderHealthOpts {
     /// Master switch for the render-health gate. Default true; the
     /// version scope (`build.rs`) can still deactivate it underneath.
@@ -457,12 +528,20 @@ pub struct RenderHealthOpts {
     pub render_gate_salvage_inline_math: bool,
 }
 
+config_setters!(RenderHealthOpts {
+    with_render_gate_enabled => render_gate_enabled: bool,
+    with_render_gate_min_layer_words => render_gate_min_layer_words: usize,
+    with_render_gate_min_jaccard => render_gate_min_jaccard: f32,
+    with_render_gate_salvage_inline_math => render_gate_salvage_inline_math: bool,
+});
+
 fn default_true() -> bool {
     true
 }
 
 /// Text-layer / markdown-shaping knobs.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct TextOpts {
     /// Detect markdown headings from fonts.
     pub detect_headings: bool,
@@ -514,8 +593,25 @@ pub struct TextOpts {
     pub scanned_text_threshold: usize,
 }
 
+config_setters!(TextOpts {
+    with_detect_headings => detect_headings: bool,
+    with_convert_html_tables => convert_html_tables: bool,
+    with_structured_tables => structured_tables: bool,
+    with_detect_code_blocks => detect_code_blocks: bool,
+    with_promote_headings => promote_headings: bool,
+    with_promote_title => promote_title: bool,
+    with_min_formula_math_chars => min_formula_math_chars: usize,
+    with_formula_inline_max_width_pts => formula_inline_max_width_pts: f64,
+    with_formula_pad_pts => formula_pad_pts: f64,
+    with_formula_layout_fallback => formula_layout_fallback: bool,
+    with_sanitize_ocr => sanitize_ocr: bool,
+    with_math_char_threshold => math_char_threshold: usize,
+    with_scanned_text_threshold => scanned_text_threshold: usize,
+});
+
 /// Structured formula and embedded-source extraction controls.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct MathOpts {
     /// Read tagged PDF formulas before invoking OCR.
     #[serde(default = "default_true")]
@@ -547,12 +643,24 @@ pub struct MathOpts {
     pub emit_provenance_comments: bool,
 }
 
+config_setters!(MathOpts {
+    with_prefer_structured_math => prefer_structured_math: bool,
+    with_allow_embedded_sources => allow_embedded_sources: bool,
+    with_prefer_embedded_jats => prefer_embedded_jats: bool,
+    with_max_embedded_bytes => max_embedded_bytes: usize,
+    with_max_formula_attachment_bytes => max_formula_attachment_bytes: usize,
+    with_max_struct_nodes => max_struct_nodes: usize,
+    with_validate_math => validate_math: bool,
+    with_emit_provenance_comments => emit_provenance_comments: bool,
+});
+
 /// Tunable knobs for the HybridConverter pipeline.
 ///
 /// Grouped into sub-structs by concern; `#[serde(flatten)]` keeps the
 /// serialized (JSON/TOML) form flat, so files written by older versions
 /// still parse.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ConverterConfig {
     /// Page-routing knobs.
     #[serde(flatten)]
@@ -578,6 +686,38 @@ pub struct ConverterConfig {
     /// Structured math and embedded-source knobs.
     #[serde(flatten)]
     pub math: MathOpts,
+}
+
+config_setters!(ConverterConfig {
+    with_routing => routing: RoutingOpts,
+    with_providers => providers: ProviderOpts,
+    with_render => render: RenderOpts,
+    with_health => health: RenderHealthOpts,
+    with_runtime => runtime: RuntimeOpts,
+    with_models => models: ModelOpts,
+    with_text => text: TextOpts,
+    with_math => math: MathOpts,
+});
+
+impl ConverterConfig {
+    /// Shortcut for the most used routing knob:
+    /// `config.with_routing_mode(RoutingMode::Never)`.
+    pub fn with_routing_mode(mut self, mode: RoutingMode) -> Self {
+        self.routing.routing_mode = mode;
+        self
+    }
+
+    /// Shortcut for `routing.use_onnx` (off means no ONNX model is loaded).
+    pub fn with_use_onnx(mut self, use_onnx: bool) -> Self {
+        self.routing.use_onnx = use_onnx;
+        self
+    }
+
+    /// Shortcut for `render.extract_images` (off keeps figure links out).
+    pub fn with_extract_images(mut self, extract_images: bool) -> Self {
+        self.render.extract_images = extract_images;
+        self
+    }
 }
 
 impl Default for RoutingOpts {
@@ -1131,5 +1271,125 @@ mod tests {
         assert_eq!(json, "\"surgical\"");
         let back: RoutingMode = serde_json::from_str(&json).unwrap();
         assert_eq!(back, RoutingMode::Surgical);
+    }
+
+    /// One call per setter, so a missing builder is a compile error here.
+    #[test]
+    fn builders_cover_every_knob() {
+        let c = ConverterConfig::default()
+            .with_routing(
+                RoutingOpts::default()
+                    .with_use_onnx(true)
+                    .with_routing_mode(RoutingMode::Never),
+            )
+            .with_providers(
+                ProviderOpts::default()
+                    .with_ort_providers(vec!["CPUExecutionProvider".into()])
+                    .with_encoder_ort_providers(Some(vec!["CPUExecutionProvider".into()]))
+                    .with_decoder_ort_providers(Some(vec!["CPUExecutionProvider".into()]))
+                    .with_layout_ort_providers(Some(vec!["CPUExecutionProvider".into()]))
+                    .with_ocr_ort_providers(Some(vec!["CPUExecutionProvider".into()]))
+                    .with_table_ort_providers(Some(vec!["CPUExecutionProvider".into()]))
+                    .with_potatr_ort_providers(Some(vec!["CPUExecutionProvider".into()])),
+            )
+            .with_render(
+                RenderOpts::default()
+                    .with_extract_images(false)
+                    .with_append_unreferenced_images(false)
+                    .with_render_dpi(150)
+                    .with_formula_dpi(150)
+                    .with_min_figure_area_pts(0.0)
+                    .with_image_output_dir("assets".into())
+                    .with_image_mode(ImageMode::EmbedBase64)
+                    .with_max_embed_bytes(1024)
+                    .with_preserve_layout(true),
+            )
+            .with_health(
+                RenderHealthOpts::default()
+                    .with_render_gate_enabled(false)
+                    .with_render_gate_min_layer_words(1)
+                    .with_render_gate_min_jaccard(0.0)
+                    .with_render_gate_salvage_inline_math(true),
+            )
+            .with_runtime(
+                RuntimeOpts::default()
+                    .with_device(Device::Cpu)
+                    .with_precision(Precision::Fp32),
+            )
+            .with_models(
+                ModelOpts::default()
+                    .with_formula_backend(FormulaBackend::TexTeller)
+                    .with_model_precision(ModelPrecision::Fp16)
+                    .with_model_quantization(ModelQuantization::Int8)
+                    .with_ocr_lang("ch".into())
+                    .with_table_backend(TableBackend::Slanet)
+                    .with_potatr_node_threshold(0.9)
+                    .with_potatr_edge_threshold(0.4)
+                    .with_potatr_suppress_iou(0.3)
+                    .with_potatr_min_text_fill(0.1),
+            )
+            .with_text(
+                TextOpts::default()
+                    .with_detect_headings(false)
+                    .with_convert_html_tables(false)
+                    .with_structured_tables(false)
+                    .with_detect_code_blocks(false)
+                    .with_promote_headings(false)
+                    .with_promote_title(false)
+                    .with_min_formula_math_chars(1)
+                    .with_formula_inline_max_width_pts(100.0)
+                    .with_formula_pad_pts(2.0)
+                    .with_formula_layout_fallback(true)
+                    .with_sanitize_ocr(false)
+                    .with_math_char_threshold(10)
+                    .with_scanned_text_threshold(20),
+            )
+            .with_math(
+                MathOpts::default()
+                    .with_prefer_structured_math(false)
+                    .with_allow_embedded_sources(false)
+                    .with_prefer_embedded_jats(true)
+                    .with_max_embedded_bytes(2048)
+                    .with_max_formula_attachment_bytes(1024)
+                    .with_max_struct_nodes(64)
+                    .with_validate_math(true)
+                    .with_emit_provenance_comments(true),
+            )
+            .with_routing_mode(RoutingMode::Surgical)
+            .with_use_onnx(false)
+            .with_extract_images(true);
+
+        assert_eq!(c.routing.routing_mode, RoutingMode::Surgical);
+        assert!(!c.routing.use_onnx);
+        assert!(c.render.extract_images);
+        assert_eq!(c.models.ocr_lang, "ch");
+        assert_eq!(c.text.scanned_text_threshold, 20);
+        assert!(c.math.emit_provenance_comments);
+        assert_eq!(c.runtime.device, Device::Cpu);
+    }
+
+    /// The builders are the migration path, not a second set of defaults:
+    /// `default().with_*` must land on the same values as field mutation.
+    #[test]
+    fn builders_are_exactly_mutation() {
+        let mut mutated = ConverterConfig::default();
+        mutated.render.extract_images = false;
+        mutated.routing.routing_mode = RoutingMode::Never;
+        mutated.models.ocr_lang = "ja".into();
+
+        let built = ConverterConfig::default()
+            .with_extract_images(false)
+            .with_routing_mode(RoutingMode::Never)
+            .with_models(ModelOpts::default().with_ocr_lang("ja".into()));
+
+        assert_eq!(built.render.extract_images, mutated.render.extract_images);
+        assert_eq!(built.routing.routing_mode, mutated.routing.routing_mode);
+        assert_eq!(built.models.ocr_lang, mutated.models.ocr_lang);
+        // Everything the builders did not touch keeps the documented default.
+        assert_eq!(built.render.render_dpi, RenderOpts::default().render_dpi);
+        assert_eq!(
+            built.text.scanned_text_threshold,
+            mutated.text.scanned_text_threshold
+        );
     }
 }

@@ -9,7 +9,7 @@
 
 use std::path::{Path, PathBuf};
 
-use bobine::{ConverterConfig, HybridConverter, RenderOpts, RoutingMode, RoutingOpts, TextOpts};
+use bobine::{ConverterConfig, HybridConverter, RenderOpts, RoutingMode, TextOpts};
 
 fn normalize(md: &str) -> String {
     md.replace("\r\n", "\n")
@@ -116,21 +116,10 @@ fn corpus_matches_goldens() {
     std::fs::create_dir_all(&golden_dir).unwrap();
     let update = std::env::var("BOBINE_UPDATE_GOLDENS").is_ok();
 
-    let config = ConverterConfig {
-        routing: RoutingOpts {
-            routing_mode: RoutingMode::Never,
-            ..Default::default()
-        },
-        render: RenderOpts {
-            extract_images: false,
-            ..Default::default()
-        },
-        text: TextOpts {
-            detect_code_blocks: false,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
+    let config = ConverterConfig::default()
+        .with_routing_mode(RoutingMode::Never)
+        .with_extract_images(false)
+        .with_text(TextOpts::default().with_detect_code_blocks(false));
 
     let mut mismatches: Vec<String> = Vec::new();
     for fixture in fixtures() {
@@ -164,22 +153,14 @@ fn figure_corpus_matches_goldens() {
     std::fs::create_dir_all(&golden_dir).unwrap();
     let update = std::env::var("BOBINE_UPDATE_GOLDENS").is_ok();
 
-    let config = ConverterConfig {
-        routing: RoutingOpts {
-            routing_mode: RoutingMode::Never,
-            ..Default::default()
-        },
-        render: RenderOpts {
-            extract_images: true,
-            append_unreferenced_images: true,
-            ..Default::default()
-        },
-        text: TextOpts {
-            detect_code_blocks: false,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
+    let config = ConverterConfig::default()
+        .with_routing_mode(RoutingMode::Never)
+        .with_render(
+            RenderOpts::default()
+                .with_extract_images(true)
+                .with_append_unreferenced_images(true),
+        )
+        .with_text(TextOpts::default().with_detect_code_blocks(false));
 
     // Only fixtures that actually embed rasters.
     let names = ["2608.05540", "solitons"];

@@ -22,7 +22,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use bobine::{ConverterConfig, HybridConverter, RenderOpts, RoutingMode, RoutingOpts, TextOpts};
+use bobine::{ConverterConfig, HybridConverter, RoutingMode, TextOpts};
 
 const FIXTURES: [&str; 3] = ["scanned_page", "potatr_table", "2608.05540"];
 
@@ -55,21 +55,10 @@ fn cache_dir() -> PathBuf {
 /// Mirrors the golden tests' config so the timings describe the inputs those
 /// goldens pin.
 fn config_for(mode: RoutingMode) -> ConverterConfig {
-    ConverterConfig {
-        routing: RoutingOpts {
-            routing_mode: mode,
-            ..Default::default()
-        },
-        render: RenderOpts {
-            extract_images: false,
-            ..Default::default()
-        },
-        text: TextOpts {
-            detect_code_blocks: false,
-            ..Default::default()
-        },
-        ..Default::default()
-    }
+    ConverterConfig::default()
+        .with_routing_mode(mode)
+        .with_extract_images(false)
+        .with_text(TextOpts::default().with_detect_code_blocks(false))
 }
 
 /// Peak resident set of this process, in MiB. On Windows this asks the OS for

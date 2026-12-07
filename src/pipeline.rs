@@ -85,7 +85,11 @@ pub struct LintOutcome {
 pub type LintFn<'a> = dyn Fn(&str) -> Result<LintOutcome> + 'a;
 
 /// Result of [`ingest_document`] — a staged, linted markdown doc.
+///
+/// `#[non_exhaustive]`: constructed inside the crate only, so a new field is
+/// not a breaking change. Read the fields; they stay `pub`.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct ConvertedDocument {
     pub md_path: PathBuf,
     pub md_text: String,
@@ -468,10 +472,7 @@ mod tests {
         // API accepts them end-to-end).
         let src = src_dir.join("t.txt");
         fs::write(&src, "x").unwrap();
-        let hooks = ProgressHooks {
-            should_continue: Box::new(|| false),
-            on_page: Box::new(|_, _| {}),
-        };
+        let hooks = ProgressHooks::default().with_should_continue(|| false);
         let md = convert_to_markdown(
             &src,
             &ConverterConfig::default(),

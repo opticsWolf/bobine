@@ -36,13 +36,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         _ => bobine::RoutingMode::Always,
     };
     let mut conv = bobine::HybridConverter::new(
-        bobine::ConverterConfig {
-            routing: bobine::RoutingOpts {
-                routing_mode: mode,
-                ..Default::default()
-            },
-            ..Default::default()
-        },
+        bobine::ConverterConfig::default().with_routing_mode(mode),
         &cache,
     );
     println!("mode = {mode:?}");
