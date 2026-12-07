@@ -413,8 +413,9 @@ bobine.ingest_document("paper.pdf", "out/",
 # and no "completed" follows a failing phase.
 bobine.ingest_document("paper.pdf", "out/",
                        on_phase=lambda phase, event: print(phase, event))
-# load_models started / completed, source started / completed,
-# pages started / completed, assemble started / completed
+# source started / completed, pages started,
+# load_models started / completed (first heavy page only),
+# pages completed, assemble started / completed
 ```
 
 ## Formula accuracy (measured)

@@ -100,8 +100,9 @@ still parses exactly as before.
       "paper.pdf", work_dir="/tmp/out",
       on_phase=lambda phase, event: print(phase, event),
   )
-  # load_models started / completed, source started / completed,
-  # pages started / completed, assemble started / completed
+  # source started / completed, pages started,
+  # load_models started / completed (first heavy page only),
+  # pages completed, assemble started / completed
   ```
 
 - **Issue kinds are unchanged.** `IssueKind` (`ModelFallback`,

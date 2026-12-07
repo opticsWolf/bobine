@@ -24,7 +24,11 @@
 //!     `LoadModels` events at all: the fast path (`RoutingMode::Never`,
 //!     `use_onnx = false`, or a text-only document) and a warm converter that
 //!     already holds every session it needs. `Completed` is emitted right after
-//!     the load that opened the session, so the pair stays balanced.
+//!     the first load that succeeds; later sessions (a mode that opens layout
+//!     on one page and TexTeller on another) load without a second pair. If a
+//!     load fails and the page falls back to the fast path, the conversion
+//!     goes on but `LoadModels` gets no `Completed` (the failure is in
+//!     [`ConversionReport`](crate::ConversionReport) as a `ModelFallback`).
 //!   - [`Phase::Source`] wraps opening the document and reading the page
 //!     count (plus embedded-source extraction).
 //!   - [`Phase::Pages`] wraps the per-page loop. `Completed` is also emitted
@@ -35,9 +39,8 @@
 //!   [`Phase::Assemble`] only. No models load on these routes, so no
 //!   `LoadModels` and no `Pages`.
 //!
-//! Outcomes straight from the callback: the enums are `#[non_exhaustive]`, so
-//! a later phase can be added without a breaking release, and matched on with a
-//! `_` arm.
+//! Both enums are `#[non_exhaustive]`: a later phase or event can be added
+//! without a breaking release, so a `match` on them needs a `_` arm.
 
 /// One stage of a conversion run.
 #[non_exhaustive]

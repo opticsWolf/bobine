@@ -160,22 +160,19 @@ an optional `cache_dir` (`None` = standard cache).
 ```rust
 use bobine::{ConverterConfig, HybridConverter, ProgressHooks, RenderOpts, RoutingMode};
 
-let mut conv = HybridConverter::new(
-    ConverterConfig::default().with_routing_mode(RoutingMode::Surgical),
-    std::path::Path::new("~/.cache/bobine"),
-);
+// Config groups are `#[non_exhaustive]` (0.11): build them with the `with_*`
+// setters. Fields stay `pub`, so direct mutation works too.
+let mut config = ConverterConfig::default()
+    .with_routing_mode(RoutingMode::Surgical)
+    .with_render(RenderOpts::default().with_extract_images(false));
+config.text.promote_title = false;
 
-// Config groups are `#[non_exhaustive]` (0.11): build with the `with_*`
-// setters. Fields stay `pub`, so mutation keeps working.
-let mut config =
-    ConverterConfig::default().with_render(RenderOpts::default().with_extract_images(false));
-config.render.append_unreferenced_images = false; // direct mutation is fine
+let mut conv = HybridConverter::new(config, std::path::Path::new("~/.cache/bobine"));
 
-// Optional phase progress: (phase, event) around model loading, reading the
-// source, the page loop and assembly — see `Phase` for the contract.
-let seen = std::cell::RefCell::new(Vec::new());
+// Optional phase progress: (phase, event) around reading the source, the
+// page loop, model loading and assembly — see `Phase` for the contract.
 let hooks = ProgressHooks::default().with_on_phase(|phase, event| {
-    seen.borrow_mut().push((phase.as_str(), event.as_str()));
+    eprintln!("{} {}", phase.as_str(), event.as_str());
 });
 let md = conv.convert_pdf_with(
     std::path::Path::new("paper.pdf"),
