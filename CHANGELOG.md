@@ -16,7 +16,7 @@ parser, and each one is listed.
   `as_str()`, `is_office()`, `is_spreadsheet()` and the two entry points
   `InputFormat::detect(path)` and `InputFormat::detect_bytes(name, bytes)`.
   Detection reads at most the first 8 KiB and decides content first, extension
-  as the tie-breaker: `%PDF-` within the first 1 KiB is a PDF; a ZIP container
+  as the tie-breaker: a file that opens with `%PDF-` is a PDF; a ZIP container
   is `.docx`/`.xlsx`/`.pptx` by extension; an OLE2 compound file is
   `.doc`/`.xls`/`.ppt`; `.xml`/`.jats` is JATS when the root element is
   `<article>` (DOCTYPE-bearing publisher files included — the same declaration
@@ -48,8 +48,9 @@ parser, and each one is listed.
 ### Behaviour changes
 
 - **A PDF under a wrong extension now converts as a PDF.** Detection goes by
-  content: `paper.txt` (or a PDF with no extension) whose bytes start with
-  `%PDF-` inside the first 1 KiB takes the PDF path. Before, it was read as
+  content: `paper.txt` (or a PDF with no extension) whose bytes open with
+  `%PDF-` takes the PDF path. A text file that merely mentions `%PDF-` stays
+  text. Before, such a PDF was read as
   text (`paper.txt`) or refused as binary. The extension still names PDFs whose
   magic is missing, so a truncated `.pdf` goes to the PDF backend and reports
   its own parse error instead of turning into Markdown.

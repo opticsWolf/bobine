@@ -13,7 +13,9 @@
 //!
 //! Content first, extension as the tie-breaker:
 //!
-//! 1. `%PDF-` within the first 1 KiB is a PDF, whatever the extension says.
+//! 1. A file that opens with `%PDF-` (after an optional BOM and whitespace) is
+//!    a PDF, whatever the extension says. A source with no extension may also
+//!    carry other junk before the header inside the first 1 KiB.
 //! 2. A ZIP container (`PK\x03\x04`) is OOXML: `.docx`/`.xlsx`/`.pptx` name
 //!    theirs, and any other extension is refused — text that happens to be a
 //!    zip is not a document, and peeking inside would need a zip dependency.
@@ -37,8 +39,8 @@ use crate::error::{BobineError, Result};
 /// Leading bytes detection reads for magic numbers.
 pub(crate) const MAGIC_PROBE_BYTES: usize = 8 * 1024;
 
-/// `%PDF-` is searched in this leading window: a PDF header may be preceded by
-/// junk (a few producers emit a BOM or blank lines first).
+/// For a source with no extension, `%PDF-` is searched in this leading window:
+/// a few producers emit junk before the header.
 const PDF_HEADER_WINDOW: usize = 1024;
 
 /// Bytes [`binaryornot_rs::check::is_binary_string`] classifies.
@@ -240,8 +242,7 @@ fn classify(
 ) -> Result<InputFormat> {
     // 1. A PDF header wins over the extension: a paper saved as `paper.txt`
     //    (or with no extension at all) is still a PDF.
-    let window = &head[..head.len().min(PDF_HEADER_WINDOW)];
-    if window.windows(b"%PDF-".len()).any(|w| w == b"%PDF-") {
+    if has_pdf_header(ext, head) {
         return Ok(InputFormat::Pdf);
     }
 
@@ -290,6 +291,29 @@ fn classify(
     Ok(InputFormat::Text)
 }
 
+/// Whether `head` is a PDF by its header.
+///
+/// The header must open the file (after an optional UTF-8 BOM and
+/// whitespace). Only a source with no extension may carry junk before it
+/// inside the first 1 KiB, which some producers emit: for a named file that
+/// search would turn every `.md` or `.rs` that *mentions* `%PDF-` near its
+/// top into a PDF.
+fn has_pdf_header(ext: Option<&str>, head: &[u8]) -> bool {
+    const HEADER: &[u8] = b"%PDF-";
+    let body = head.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(head);
+    let start = body
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .unwrap_or(body.len());
+    if body[start..].starts_with(HEADER) {
+        return true;
+    }
+    ext.is_none()
+        && head[..head.len().min(PDF_HEADER_WINDOW)]
+            .windows(HEADER.len())
+            .any(|w| w == HEADER)
+}
+
 /// True when `xml` parses and its root element is JATS `<article>`.
 ///
 /// A generic `<config>`, `<feed>` or HTML document is not a JATS article: it
@@ -324,13 +348,32 @@ mod tests {
             InputFormat::detect_bytes("paper", bytes).unwrap(),
             InputFormat::Pdf
         );
-        // Junk before the header is fine inside the first 1 KiB.
+        // Whitespace before the header is fine for any name ...
         let mut padded = vec![b'\n'; 30];
         padded.extend_from_slice(bytes);
         assert_eq!(
-            InputFormat::detect_bytes("scan", &padded).unwrap(),
+            InputFormat::detect_bytes("scan.txt", &padded).unwrap(),
             InputFormat::Pdf
         );
+        // ... other junk only for a nameless source.
+        let mut junk = b"HTTP/1.1 200 OK\r\n\r\n".to_vec();
+        junk.extend_from_slice(bytes);
+        assert_eq!(
+            InputFormat::detect_bytes("scan", &junk).unwrap(),
+            InputFormat::Pdf
+        );
+    }
+
+    #[test]
+    fn text_that_mentions_the_pdf_header_stays_text() {
+        let doc = b"# PDF notes\n\nEvery PDF starts with `%PDF-1.7`.\n";
+        for name in ["notes.md", "format.rs", "notes.txt"] {
+            assert_eq!(
+                InputFormat::detect_bytes(name, doc).unwrap(),
+                InputFormat::Text,
+                "{name}"
+            );
+        }
     }
 
     #[test]

@@ -1676,12 +1676,11 @@ impl HybridConverter {
                     .and_then(|s| s.to_str())
                     .unwrap_or("document");
                 let md_path = work_dir.join(format!("{stem}.md"));
-                std::fs::write(&md_path, &out.markdown)?;
                 emit_phase(hooks, Phase::Source, PhaseEvent::Completed);
                 emit_phase(hooks, Phase::Assemble, PhaseEvent::Started);
-                let md = std::fs::read_to_string(&md_path).map_err(BobineError::Io)?;
+                std::fs::write(&md_path, &out.markdown)?;
                 emit_phase(hooks, Phase::Assemble, PhaseEvent::Completed);
-                Ok(md)
+                Ok(out.markdown)
             }
             InputFormat::Text => {
                 emit_phase(hooks, Phase::Source, PhaseEvent::Started);

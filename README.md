@@ -196,7 +196,7 @@ GPU, including the table slots that are CPU-pinned by default.
 One decision picks the parser: `bobine::InputFormat` (Python:
 `bobine.detect_format(path)`), shared by `convert()`, `is_supported()`, the
 ingest pipeline and `convert_bytes()`. Content first, extension as the
-tie-breaker: `%PDF-` within the first 1 KiB is a PDF whatever the file is
+tie-breaker: a file that opens with `%PDF-` is a PDF whatever it is
 called; a ZIP is `.docx` / `.xlsx` / `.pptx` and an OLE2 compound file is
 `.doc` / `.xls` / `.ppt`; `.xml` / `.jats` is JATS when the root element is
 `<article>`; everything else is read as UTF-8 text unless it is binary, which
