@@ -2,10 +2,84 @@
 
 ## [Unreleased]
 
-The one-time breaking cleanups of the 0.11 ladder (rung 1 of
-`docs/release_plan_0.10.4_0.11.md`). Conversion behaviour is unchanged: every
-golden file stays byte-identical, and the flattened config (JSON/TOML) form
-still parses exactly as before.
+The 0.11 ladder's first two rungs. Rung 1 (below, "Breaking changes /
+migration") is the one-time breaking cleanup: the flattened config (JSON/TOML)
+form still parses exactly as before. Rung 2 ("Added" / "Behaviour changes") is
+additive — no existing public item changed shape or meaning. Goldens stay
+byte-identical; the behaviour changes are in *which* files route to which
+parser, and each one is listed.
+
+### Added
+
+- **`InputFormat` and format detection (rung 2).** `bobine::InputFormat`
+  (`Pdf`, `Docx`, `Xlsx`, `Pptx`, `Doc`, `Xls`, `Ppt`, `Jats`, `Text`) with
+  `as_str()`, `is_office()`, `is_spreadsheet()` and the two entry points
+  `InputFormat::detect(path)` and `InputFormat::detect_bytes(name, bytes)`.
+  Detection reads at most the first 8 KiB and decides content first, extension
+  as the tie-breaker: `%PDF-` within the first 1 KiB is a PDF; a ZIP container
+  is `.docx`/`.xlsx`/`.pptx` by extension; an OLE2 compound file is
+  `.doc`/`.xls`/`.ppt`; `.xml`/`.jats` is JATS when the root element is
+  `<article>` (DOCTYPE-bearing publisher files included — the same declaration
+  stripping the JATS parser does); everything else is text unless it is binary,
+  which is refused with `BobineError::UnsupportedFormat`. The type is
+  `#[non_exhaustive]` and serializes as snake_case. **Unknown text keeps
+  converting**: `.rs`, `.csv`, `.json`, `.html` and files with no extension
+  stay `Text`. One decision now drives `convert`, `convert_to_markdown_with`,
+  the shared ingest pipeline, `is_supported`, the Excel sheet siblings, the
+  ingest page count and the Office picture staging; the private `Route` /
+  `route_for` / `ext_of` helpers are gone.
+- **`HybridConverter::convert_bytes(name, bytes, work_dir, hooks)`.** In-memory
+  input for the routes whose backend already takes bytes: `Jats` (parsed with
+  `convert_jats_str`, markdown staged into `work_dir` as the path route does,
+  `name` supplying the `<stem>.md`) and `Text` (UTF-8). Every other format
+  returns `UnsupportedFormat("... from bytes is not supported yet; pass a
+  path")` — PDF bytes wait until `pdf_oxide` can open from memory. Same 256 MiB
+  input limit and the same `Source` / `Assemble` phase pairs as the file
+  routes.
+- **Python: `bobine.detect_format(path) -> str`** (the snake_case name) and
+  **`HybridConverter.convert_bytes(name, data, work_dir, on_phase=None) -> str`**,
+  both documented in `python/bobine/__init__.pyi`.
+- **Tests:** `tests/test_source.rs` pins one case per signature (PDF, ZIP+docx,
+  OLE2+doc, JATS article, non-article XML, plain text, `.rs`, no extension),
+  binary under `.txt`, a PDF under `.txt`, a ZIP under `.txt`, a truncated
+  `.pdf`, `detect_bytes` agreeing with `detect` on every fixture, and the
+  `convert_bytes` routes; `python/tests/test_source.py` covers the bindings.
+
+### Behaviour changes
+
+- **A PDF under a wrong extension now converts as a PDF.** Detection goes by
+  content: `paper.txt` (or a PDF with no extension) whose bytes start with
+  `%PDF-` inside the first 1 KiB takes the PDF path. Before, it was read as
+  text (`paper.txt`) or refused as binary. The extension still names PDFs whose
+  magic is missing, so a truncated `.pdf` goes to the PDF backend and reports
+  its own parse error instead of turning into Markdown.
+- **A non-`<article>` `.xml`/`.jats` now converts as text.** Before,
+  `convert()` routed every `.xml`/`.jats` file to the JATS parser, which
+  refused a config file or feed with `Err(Jats("not a JATS article"))`. Now the
+  root element decides: `<article>` is JATS, anything else falls through to the
+  text rule and converts as its own UTF-8 text (so a stray `config.xml` in an
+  ingest folder becomes a Markdown document instead of an error). Folder ingest
+  keeps skipping non-article XML — `is_supported` is unchanged in meaning
+  there.
+- **ZIP and OLE2 containers are named by their extension.** A ZIP is
+  `.docx`/`.xlsx`/`.pptx` and an OLE2 file is `.doc`/`.xls`/`.ppt`; any other
+  extension is `UnsupportedFormat` (a zip does not get opened to guess, and no
+  zip dependency was added). Before, e.g. docx bytes named `.doc` (or `.ppt`)
+  went to `office_oxide`, which sniffs content. Correctly named files are
+  unaffected.
+- **`is_supported(path)` needs a readable file.** It stays "true for every
+  format with a parser, and for text only when the extension is in
+  `TEXT_EXTS`", but detection failure (missing path, oversized, binary,
+  unreadable) now answers `false` for *every* extension — before, `a.pdf`
+  returned `true` from the extension alone. Folder ingest only ever asks about
+  files it listed, so it sees no difference; a caller using `is_supported` as a
+  pure extension check should use `SUPPORTED_EXTENSIONS` / `TEXT_EXTS`.
+- **DOCTYPE-bearing JATS articles are now seen by folder ingest.** Real
+  publisher files carry `<!DOCTYPE article PUBLIC ...>`, which `roxmltree`
+  rejects; the 0.10.4 `<article>` sniff did not strip it, so a corpus of
+  publisher JATS `.xml` files was still skipped by `collect_sources`. Detection
+  uses the parser's own declaration stripping, so those files are ingested
+  (they already converted fine through `convert()`).
 
 ### Breaking changes / migration
 

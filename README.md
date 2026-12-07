@@ -20,6 +20,7 @@
 - [Performance](#performance) (CPU vs CUDA vs quantization)
 - [Formula OCR](#formula-ocr) · [OCR batching](#ocr-batching)
 - [Office documents](#office-documents) · [Output contract](#output-contract)
+- [Format detection](#format-detection)
 - [Module layout](#module-layout) · [Testing](#testing)
 - [Docs](#docs) · [License](#license)
 
@@ -190,6 +191,24 @@ okfgraph accept (`bobine.DEVICES` / `bobine.PRECISIONS` list them).
 GPU, including the table slots that are CPU-pinned by default.
 `conv.describe()` reports the resolved plan per pass.
 
+## Format detection
+
+One decision picks the parser: `bobine::InputFormat` (Python:
+`bobine.detect_format(path)`), shared by `convert()`, `is_supported()`, the
+ingest pipeline and `convert_bytes()`. Content first, extension as the
+tie-breaker: `%PDF-` within the first 1 KiB is a PDF whatever the file is
+called; a ZIP is `.docx` / `.xlsx` / `.pptx` and an OLE2 compound file is
+`.doc` / `.xls` / `.ppt`; `.xml` / `.jats` is JATS when the root element is
+`<article>`; everything else is read as UTF-8 text unless it is binary, which
+is refused with `UnsupportedFormat` instead of an "invalid UTF-8" I/O error.
+Unknown text keeps converting — a `.rs`, `.csv`, `.json` or `.html` file, or a
+file with no extension, is `Text`. A `.pdf` whose magic is missing keeps the
+PDF route so the backend can report its own parse error.
+
+`bobine::InputFormat` also feeds `HybridConverter::convert_bytes(name, bytes,
+work_dir, hooks)` for input that arrives in memory: JATS and text convert from
+bytes today, every other format asks for a path.
+
 ## Module layout
 
 ```
@@ -198,6 +217,7 @@ src/
 ├── config.rs         ConverterConfig · RoutingMode · Device/Precision · runtime_plan
 ├── engine.rs         OnnxEngine (lazy model manager: TexTeller/Layout/OCR/Table/POTATR)
 ├── converter.rs      HybridConverter (core PDF/Office pipeline + binary-sniffed text fallback)
+├── format.rs         InputFormat — magic/ZIP/OLE2/JATS detection, the one dispatch decision
 ├── tex_teller.rs     TexTeller ONNX — ViT encoder → RoBERTa decoder
 ├── rapid_layout.rs   PP-DocLayout_plus-L page layout analysis (RT-DETR)
 ├── rapid_ocr.rs      PaddleOCR det + rec (DBNet / CRNN, CTC decode)
