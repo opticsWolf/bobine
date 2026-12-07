@@ -19,6 +19,7 @@ pub mod office_images;
 mod pdf_math_raw;
 pub mod pdf_source;
 pub mod pipeline;
+pub mod progress;
 pub mod rapid_layout;
 pub mod rapid_ocr;
 pub mod rapid_potatr;
@@ -56,6 +57,7 @@ pub use office_images::{
 };
 pub use pdf_source::PdfDocumentSource;
 pub use pipeline::{ConvertedDocument, LintOutcome};
+pub use progress::{Phase, PhaseEvent};
 pub use rapid_table::RapidTable;
 pub use render_gate::{GateAction, RENDER_GATE_CUTOFF, RenderGateStats};
 pub use report::{ConversionReport, IssueKind, PageIssue, RunStatus};

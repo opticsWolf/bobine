@@ -601,15 +601,53 @@ impl PyHybridConverter {
         Ok(out)
     }
 
-    fn convert(&mut self, input: &str, work_dir: &str) -> PyResult<String> {
+    #[pyo3(signature = (input, work_dir, on_phase=None))]
+    fn convert<'py>(
+        &mut self,
+        py: Python<'py>,
+        input: &str,
+        work_dir: &str,
+        on_phase: Option<Bound<'py, PyAny>>,
+    ) -> PyResult<String> {
+        let _ = py;
+        let cbs = PyCallbacks {
+            lint: None,
+            should_continue: None,
+            on_page: None,
+            on_phase,
+        };
+        let hooks = hooks_from(&cbs);
         self.inner
-            .convert(std::path::Path::new(input), std::path::Path::new(work_dir))
+            .convert_with_hooks(
+                std::path::Path::new(input),
+                std::path::Path::new(work_dir),
+                &hooks,
+            )
             .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
     }
 
-    fn convert_pdf(&mut self, path: &str, work_dir: &str) -> PyResult<String> {
+    #[pyo3(signature = (path, work_dir, on_phase=None))]
+    fn convert_pdf<'py>(
+        &mut self,
+        py: Python<'py>,
+        path: &str,
+        work_dir: &str,
+        on_phase: Option<Bound<'py, PyAny>>,
+    ) -> PyResult<String> {
+        let _ = py;
+        let cbs = PyCallbacks {
+            lint: None,
+            should_continue: None,
+            on_page: None,
+            on_phase,
+        };
+        let hooks = hooks_from(&cbs);
         self.inner
-            .convert_pdf(std::path::Path::new(path), std::path::Path::new(work_dir))
+            .convert_pdf_with(
+                std::path::Path::new(path),
+                std::path::Path::new(work_dir),
+                &hooks,
+            )
             .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
     }
 
@@ -636,7 +674,7 @@ impl PyHybridConverter {
     /// raises PyO3's borrow error rather than corrupting state, and every
     /// caller in the stack serialises (okfgraph's lock, the host's
     /// per-settings lock).
-    #[pyo3(signature = (path, output_dir, lint_callback=None, should_continue=None, on_page=None))]
+    #[pyo3(signature = (path, output_dir, lint_callback=None, should_continue=None, on_page=None, on_phase=None))]
     fn ingest_document<'py>(
         &mut self,
         py: Python<'py>,
@@ -645,12 +683,14 @@ impl PyHybridConverter {
         lint_callback: Option<Bound<'py, PyAny>>,
         should_continue: Option<Bound<'py, PyAny>>,
         on_page: Option<Bound<'py, PyAny>>,
+        on_phase: Option<Bound<'py, PyAny>>,
     ) -> PyResult<PyConvertedDocument> {
         let _ = py;
         let cbs = PyCallbacks {
             lint: lint_callback,
             should_continue,
             on_page,
+            on_phase,
         };
         let lint = lint_from(&cbs);
         let hooks = hooks_from(&cbs);
@@ -701,15 +741,30 @@ impl PyHybridConverter {
 }
 
 #[pyfunction]
-fn convert_to_markdown(
+#[pyo3(signature = (path, config, work_dir, cache_dir, on_phase=None))]
+fn convert_to_markdown<'py>(
+    py: Python<'py>,
     path: &str,
     config: &PyConverterConfig,
     work_dir: &str,
     cache_dir: &str,
+    on_phase: Option<Bound<'py, PyAny>>,
 ) -> PyResult<String> {
+    let _ = py;
+    let cbs = PyCallbacks {
+        lint: None,
+        should_continue: None,
+        on_page: None,
+        on_phase,
+    };
+    let hooks = hooks_from(&cbs);
     let mut converter = HybridConverter::new(config.inner.clone(), std::path::Path::new(cache_dir));
     converter
-        .convert(std::path::Path::new(path), std::path::Path::new(work_dir))
+        .convert_with_hooks(
+            std::path::Path::new(path),
+            std::path::Path::new(work_dir),
+            &hooks,
+        )
         .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
 }
 
@@ -878,6 +933,7 @@ struct PyCallbacks<'py> {
     lint: Option<Bound<'py, PyAny>>,
     should_continue: Option<Bound<'py, PyAny>>,
     on_page: Option<Bound<'py, PyAny>>,
+    on_phase: Option<Bound<'py, PyAny>>,
 }
 
 /// The lint hook: a Python callable returning `None` or `(fixed, content)`.
@@ -905,30 +961,37 @@ fn lint_from<'a>(cbs: &PyCallbacks<'a>) -> Option<Box<crate::pipeline::LintFn<'a
     })
 }
 
-/// The progress hooks: a per-page callback and a `should_continue` gate.
+/// The progress hooks: a per-page callback, a `should_continue` gate and the
+/// coarse phase callback, called as `on_phase(phase, event)` with the
+/// snake_case names (`"load_models"` / `"source"` / `"pages"` / `"assemble"`
+/// and `"started"` / `"completed"`).
 fn hooks_from<'a>(cbs: &PyCallbacks<'a>) -> ProgressHooks<'a> {
-    ProgressHooks {
-        should_continue: match &cbs.should_continue {
-            Some(f) => {
-                let f = f.clone();
-                Box::new(move || f.call0().and_then(|b| b.extract::<bool>()).unwrap_or(true))
-            }
-            None => Box::new(|| true),
-        },
-        on_page: match &cbs.on_page {
-            Some(f) => {
-                let f = f.clone();
-                Box::new(move |i: usize, n: usize| {
-                    let _ = f.call1((i, n));
-                })
-            }
-            None => Box::new(|_, _| {}),
-        },
+    let mut hooks = ProgressHooks::new();
+    if let Some(f) = &cbs.should_continue {
+        let f = f.clone();
+        hooks = hooks.with_should_continue(move || {
+            f.call0().and_then(|b| b.extract::<bool>()).unwrap_or(true)
+        });
     }
+    if let Some(f) = &cbs.on_page {
+        let f = f.clone();
+        hooks = hooks.with_on_page(move |i: usize, n: usize| {
+            let _ = f.call1((i, n));
+        });
+    }
+    if let Some(f) = &cbs.on_phase {
+        let f = f.clone();
+        hooks = hooks.with_on_phase(
+            move |phase: crate::progress::Phase, event: crate::progress::PhaseEvent| {
+                let _ = f.call1((phase.as_str(), event.as_str()));
+            },
+        );
+    }
+    hooks
 }
 
 #[pyfunction]
-#[pyo3(signature = (path, output_dir, config=None, lint_callback=None, should_continue=None, on_page=None, cache_dir=None))]
+#[pyo3(signature = (path, output_dir, config=None, lint_callback=None, should_continue=None, on_page=None, cache_dir=None, on_phase=None))]
 fn ingest_document<'py>(
     py: Python<'py>,
     path: &str,
@@ -938,11 +1001,14 @@ fn ingest_document<'py>(
     should_continue: Option<Bound<'py, PyAny>>,
     on_page: Option<Bound<'py, PyAny>>,
     cache_dir: Option<&str>,
+    on_phase: Option<Bound<'py, PyAny>>,
 ) -> PyResult<PyConvertedDocument> {
+    let _ = py;
     let cbs = PyCallbacks {
         lint: lint_callback,
         should_continue,
         on_page,
+        on_phase,
     };
 
     let owned_lint = lint_from(&cbs);

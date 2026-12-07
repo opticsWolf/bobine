@@ -207,8 +207,18 @@ class HybridConverter:
     a concurrent call raises rather than corrupting state.
     '''
     def __init__(self, config: ConverterConfig, cache_dir: str) -> None: ...
-    def convert(self, input: str, work_dir: str) -> str: ...
-    def convert_pdf(self, path: str, work_dir: str) -> str: ...
+    def convert(
+        self,
+        input: str,
+        work_dir: str,
+        on_phase: Optional[PhaseCallback] = None,
+    ) -> str: ...
+    def convert_pdf(
+        self,
+        path: str,
+        work_dir: str,
+        on_phase: Optional[PhaseCallback] = None,
+    ) -> str: ...
     def recognize_formula(self, image_path: str) -> Optional[str]: ...
     def convert_jats(self, path: str, work_dir: str) -> JatsDocument: ...
     def ingest_document(
@@ -218,6 +228,7 @@ class HybridConverter:
         lint_callback: Optional[LintCallback] = None,
         should_continue: Optional[Callable[[], bool]] = None,
         on_page: Optional[Callable[[int, int], None]] = None,
+        on_phase: Optional[PhaseCallback] = None,
     ) -> ConvertedDocument: ...
     def describe(self) -> Dict[str, Any]:
         '''Per-pass plan: {"device_requested", "precision_requested",
@@ -252,6 +263,7 @@ def convert_to_markdown(
     config: ConverterConfig,
     work_dir: str,
     cache_dir: str,
+    on_phase: Optional[PhaseCallback] = None,
 ) -> str: ...
 
 class ConvertedDocument:
@@ -300,6 +312,12 @@ def convert_jats(
 
 LintCallback = Callable[[str], Optional[Tuple[bool, str]]]
 
+#: Phase progress: called as ``on_phase(phase, event)`` with the snake_case
+#: names — phase is ``"load_models"``, ``"source"``, ``"pages"`` or
+#: ``"assemble"``; event is ``"started"`` or ``"completed"``. Pairs are
+#: emitted around each phase and no ``"completed"`` follows an error.
+PhaseCallback = Callable[[str, str], None]
+
 # The accepted device / precision words (tuples), the single source of truth.
 DEVICES: Tuple[str, ...]
 PRECISIONS: Tuple[str, ...]
@@ -324,6 +342,7 @@ def ingest_document(
     should_continue: Optional[Callable[[], bool]] = None,
     on_page: Optional[Callable[[int, int], None]] = None,
     cache_dir: Optional[str] = None,
+    on_phase: Optional[PhaseCallback] = None,
 ) -> ConvertedDocument: ...
 
 def model_status(

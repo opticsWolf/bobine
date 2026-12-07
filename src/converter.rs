@@ -14,19 +14,31 @@ use crate::engine::OnnxEngine;
 use crate::error::{BobineError, Result};
 use crate::math_source::{EmbeddedFile, MathOrigin, MathSourceReport, MathSpan};
 use crate::pdf_source::{PdfDocumentSource, PdfSource, SourceChar};
+use crate::progress::{Phase, PhaseEvent};
 use crate::rapid_layout::LayoutRegion;
 use crate::render_gate::{
     GateAction, RenderGateStats, gate_tokens, render_gate_decision, version_in_scope, word_jaccard,
 };
 use crate::report::{ConversionReport, IssueKind, PageIssue, RunStatus};
 
-/// Progress / cancellation hooks for long-running conversions.
+/// Progress, cancellation and phase hooks for long-running conversions.
+///
+/// Build it with [`ProgressHooks::new`] (or [`Default`]) and the `with_*`
+/// methods. `#[non_exhaustive]` since 0.11, so a new hook is not a breaking
+/// release; the fields stay `pub` for reading and replacing.
 ///
 /// - `should_continue`: return `false` to stop after the current page.
 /// - `on_page`: called as `(page_index, page_count)` (0-based index).
+/// - `on_phase`: called as `(phase, event)` around each phase of the run —
+///   see [`Phase`] for the exact contract.
+#[non_exhaustive]
 pub struct ProgressHooks<'a> {
+    /// Cancellation gate, asked before every page.
     pub should_continue: Box<dyn Fn() -> bool + 'a>,
+    /// Per-page progress callback.
     pub on_page: Box<dyn Fn(usize, usize) + 'a>,
+    /// Coarse phase callback ([`Phase`] + [`PhaseEvent`]).
+    pub on_phase: Box<dyn Fn(Phase, PhaseEvent) + 'a>,
 }
 
 impl Default for ProgressHooks<'_> {
@@ -34,8 +46,55 @@ impl Default for ProgressHooks<'_> {
         Self {
             should_continue: Box::new(|| true),
             on_page: Box::new(|_, _| {}),
+            on_phase: Box::new(|_, _| {}),
         }
     }
+}
+
+impl<'a> ProgressHooks<'a> {
+    /// Hooks that observe nothing and never cancel — the same as
+    /// [`Default`].
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Replace the cancellation gate.
+    pub fn with_should_continue(mut self, f: impl Fn() -> bool + 'a) -> Self {
+        self.should_continue = Box::new(f);
+        self
+    }
+
+    /// Replace the per-page callback.
+    pub fn with_on_page(mut self, f: impl Fn(usize, usize) + 'a) -> Self {
+        self.on_page = Box::new(f);
+        self
+    }
+
+    /// Replace the phase callback.
+    pub fn with_on_phase(mut self, f: impl Fn(Phase, PhaseEvent) + 'a) -> Self {
+        self.on_phase = Box::new(f);
+        self
+    }
+}
+
+/// Emit one phase event through the caller's `on_phase` hook.
+fn emit_phase(hooks: &ProgressHooks<'_>, phase: Phase, event: PhaseEvent) {
+    (hooks.on_phase)(phase, event);
+}
+
+/// Per-run state of the [`Phase::LoadModels`] pair.
+///
+/// Models load lazily on the first page that takes the ONNX path, so the pair
+/// is emitted from there and only once per run.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum ModelsPhase {
+    /// Nothing emitted yet in this run.
+    #[default]
+    Pending,
+    /// `Started` emitted; waiting for the load that completes it.
+    Started,
+    /// Pair emitted; the run reuses the sessions from here on.
+    Done,
 }
 
 // ---------------------------------------------------------------------------
@@ -1350,6 +1409,8 @@ pub struct HybridConverter {
     last_report: ConversionReport,
     /// Set by [`HybridConverter::close`]; a closed converter refuses work.
     closed: bool,
+    /// Where this run's [`Phase::LoadModels`] pair stands (0.11).
+    models_phase: ModelsPhase,
 }
 
 impl HybridConverter {
@@ -1363,6 +1424,7 @@ impl HybridConverter {
             last_page_count: 0,
             last_report: ConversionReport::default(),
             closed: false,
+            models_phase: ModelsPhase::default(),
         }
     }
 
@@ -1507,6 +1569,18 @@ impl HybridConverter {
         self.convert_with(input, work_dir, &ProgressHooks::default())
     }
 
+    /// [`Self::convert`] with caller hooks (the Python binding's `convert`).
+    #[cfg(feature = "extension-module")]
+    pub(crate) fn convert_with_hooks(
+        &mut self,
+        input: &Path,
+        work_dir: &Path,
+        hooks: &ProgressHooks<'_>,
+    ) -> Result<String> {
+        crate::input_limits::ensure_input_file_size(input)?;
+        self.convert_with(input, work_dir, hooks)
+    }
+
     /// Route one source to its parser, hooks included.
     ///
     /// The single dispatch point behind [`Self::convert`] (default hooks) and
@@ -1523,15 +1597,29 @@ impl HybridConverter {
         self.last_report = ConversionReport::default();
         match route_for(path) {
             Route::Pdf => self.convert_pdf_with(path, work_dir, hooks),
-            Route::Office => self.convert_office_staged(path, work_dir),
+            Route::Office => self.convert_office_staged(path, work_dir, hooks),
             // Structured source beats the text fallback: JATS carries
             // MathML/table/figure structure that plain UTF-8 reading
             // would flatten into tag soup.
             Route::Jats => {
+                emit_phase(hooks, Phase::Source, PhaseEvent::Started);
                 let doc = self.convert_jats(path, work_dir)?;
-                std::fs::read_to_string(&doc.md_path).map_err(BobineError::Io)
+                emit_phase(hooks, Phase::Source, PhaseEvent::Completed);
+                emit_phase(hooks, Phase::Assemble, PhaseEvent::Started);
+                let md = std::fs::read_to_string(&doc.md_path).map_err(BobineError::Io)?;
+                emit_phase(hooks, Phase::Assemble, PhaseEvent::Completed);
+                Ok(md)
             }
-            Route::Text => self.convert_text(path),
+            Route::Text => {
+                emit_phase(hooks, Phase::Source, PhaseEvent::Started);
+                let md = self.convert_text(path)?;
+                emit_phase(hooks, Phase::Source, PhaseEvent::Completed);
+                // The read is the whole conversion, but the pair stays so
+                // every non-PDF route reports the same two phases.
+                emit_phase(hooks, Phase::Assemble, PhaseEvent::Started);
+                emit_phase(hooks, Phase::Assemble, PhaseEvent::Completed);
+                Ok(md)
+            }
         }
     }
 
@@ -1583,6 +1671,9 @@ impl HybridConverter {
         self.gate_stats = RenderGateStats::default();
         self.last_report = ConversionReport::default();
         self.last_page_count = 0;
+        self.models_phase = ModelsPhase::Pending;
+
+        emit_phase(hooks, Phase::Source, PhaseEvent::Started);
         let n_pages = pdf.page_count()?;
         self.last_page_count = n_pages;
         self.last_report.pages_total = n_pages;
@@ -1592,20 +1683,25 @@ impl HybridConverter {
         } else {
             (None, Vec::new())
         };
+        emit_phase(hooks, Phase::Source, PhaseEvent::Completed);
         if let Some(markdown) = attached_jats {
             // The document's own JATS carried the text: every page is done,
             // no per-page path ran, and nothing degraded.
+            emit_phase(hooks, Phase::Assemble, PhaseEvent::Started);
             self.last_report.pages_done = n_pages;
-            return Ok(if self.config.text.promote_title {
+            let md = if self.config.text.promote_title {
                 promote_document_title(&markdown)
             } else {
                 markdown
-            });
+            };
+            emit_phase(hooks, Phase::Assemble, PhaseEvent::Completed);
+            return Ok(md);
         }
 
         std::fs::create_dir_all(work_dir)?;
         let mut blocks: Vec<String> = Vec::with_capacity(n_pages);
 
+        emit_phase(hooks, Phase::Pages, PhaseEvent::Started);
         for i in 0..n_pages {
             if !(hooks.should_continue)() {
                 info!("conversion cancelled at page {} of {}", i + 1, n_pages);
@@ -1655,7 +1751,7 @@ impl HybridConverter {
             } else {
                 Vec::new()
             };
-            let (page_md, path) = self.route_page(pdf, i, work_dir, &assets)?;
+            let (page_md, path) = self.route_page(pdf, i, work_dir, &assets, hooks)?;
             let final_md = if self.config.render.extract_images
                 && self.config.render.append_unreferenced_images
             {
@@ -1672,6 +1768,8 @@ impl HybridConverter {
             self.last_report.pages_done += 1;
         }
 
+        emit_phase(hooks, Phase::Pages, PhaseEvent::Completed);
+        emit_phase(hooks, Phase::Assemble, PhaseEvent::Started);
         let mut joined = blocks.join("\n\n---\n\n");
         if !embedded_math.is_empty() {
             if !joined.trim().is_empty() {
@@ -1680,11 +1778,13 @@ impl HybridConverter {
             joined.push_str(&embedded_math.join("\n\n"));
         }
         self.finish_report();
-        Ok(if self.config.text.promote_title {
+        let md = if self.config.text.promote_title {
             promote_document_title(&joined)
         } else {
             joined
-        })
+        };
+        emit_phase(hooks, Phase::Assemble, PhaseEvent::Completed);
+        Ok(md)
     }
 
     /// Settle the per-run report once every page is done.
@@ -1945,8 +2045,9 @@ impl HybridConverter {
         index: usize,
         work_dir: &Path,
         assets: &[EmbeddedAsset],
+        hooks: &ProgressHooks<'_>,
     ) -> Result<(String, PagePath)> {
-        let (md, path) = self.route_page_inner(pdf, index, work_dir, assets)?;
+        let (md, path) = self.route_page_inner(pdf, index, work_dir, assets, hooks)?;
         // Pattern-based section-heading promotion runs on every mode's output
         // (font heuristics miss numbered sections in all of them).
         let md = if self.config.text.promote_headings {
@@ -1977,6 +2078,7 @@ impl HybridConverter {
         index: usize,
         work_dir: &Path,
         assets: &[EmbeddedAsset],
+        hooks: &ProgressHooks<'_>,
     ) -> Result<(String, PagePath)> {
         let structured = self.structured_math_for_page(pdf, index);
         if !self.config.routing.use_onnx || self.config.routing.routing_mode == RoutingMode::Never {
@@ -1989,8 +2091,18 @@ impl HybridConverter {
 
         if self.config.routing.routing_mode == RoutingMode::Surgical {
             if is_scanned(pdf, index, self.config.text.scanned_text_threshold) {
-                self.engine.ensure_models()?;
-                match self.full_structure_page_markdown(pdf, index, work_dir, assets, &structured) {
+                self.begin_models_phase(hooks);
+                let loaded = self.engine.ensure_models();
+                self.finish_models_phase(hooks, loaded.is_ok());
+                loaded?;
+                match self.full_structure_page_markdown(
+                    pdf,
+                    index,
+                    work_dir,
+                    assets,
+                    &structured,
+                    hooks,
+                ) {
                     Ok(Some(md)) if !md.trim().is_empty() => {
                         info!("page {}: scanned → ONNX layout+OCR", index + 1);
                         return Ok((
@@ -2018,7 +2130,7 @@ impl HybridConverter {
                     PagePath::Fast,
                 ));
             }
-            let md = self.surgical_page_markdown(pdf, index, work_dir, &structured)?;
+            let md = self.surgical_page_markdown(pdf, index, work_dir, &structured, hooks)?;
             let md = interleave_images(pdf, index, &self.config.render, &md, work_dir, assets);
             return Ok((
                 self.merge_structured_math(pdf, index, md, &structured),
@@ -2028,7 +2140,9 @@ impl HybridConverter {
 
         // AUTO / ALWAYS
         if needs_onnx(pdf, index, &self.config) {
-            match self.full_structure_page_markdown(pdf, index, work_dir, assets, &structured) {
+            let full =
+                self.full_structure_page_markdown(pdf, index, work_dir, assets, &structured, hooks);
+            match full {
                 Ok(Some(md)) if !md.trim().is_empty() => {
                     info!("page {} → ONNX layout+OCR", index + 1);
                     return Ok((
@@ -2225,6 +2339,7 @@ impl HybridConverter {
         index: usize,
         work_dir: &Path,
         structured: &[MathSpan],
+        hooks: &ProgressHooks<'_>,
     ) -> Result<String> {
         let fast_md = fast_page_markdown(pdf, index)?;
 
@@ -2241,7 +2356,10 @@ impl HybridConverter {
             let dpi = self.config.render.formula_dpi;
             if let Ok(img) = render_page_image(pdf, index, dpi) {
                 let scale = dpi as f32 / 72.0;
-                if let Ok(regions) = self.engine.layout_regions(&img) {
+                self.begin_models_phase(hooks);
+                let regions = self.engine.layout_regions(&img);
+                self.finish_models_phase(hooks, regions.is_ok());
+                if let Ok(regions) = regions {
                     boxes = regions
                         .into_iter()
                         .filter(|r| {
@@ -2308,8 +2426,11 @@ impl HybridConverter {
         );
 
         let mut replacements: Vec<(String, String)> = Vec::new();
+        self.begin_models_phase(hooks);
         for (j, crop_path) in &crops {
-            if let Some(latex) = self.engine.recognize_formula(crop_path)? {
+            let latex = self.engine.recognize_formula(crop_path);
+            self.finish_models_phase(hooks, latex.is_ok());
+            if let Some(latex) = latex? {
                 let Some(latex) = sanitize_ocr_latex(&self.config, &latex) else {
                     continue;
                 };
@@ -2353,6 +2474,43 @@ impl HybridConverter {
         pdf.extract_image_files(index, &out_dir, "img")
     }
 
+    /// Whether this run's ONNX work still has a session to open.
+    ///
+    /// Sessions are lazy, so this is the honest "will a load actually happen"
+    /// question at the moment a page takes the heavy path: the slots the
+    /// routing mode uses, minus what this converter already holds.
+    fn models_pending(&self) -> bool {
+        let loaded = self.engine.loaded();
+        match self.config.routing.routing_mode {
+            RoutingMode::Never => false,
+            RoutingMode::Surgical => {
+                !loaded.formula || (self.config.text.formula_layout_fallback && !loaded.layout)
+            }
+            RoutingMode::Auto | RoutingMode::Always => {
+                !loaded.formula || !loaded.layout || !loaded.ocr
+            }
+        }
+    }
+
+    /// Open the run's [`Phase::LoadModels`] pair if this page's ONNX work is
+    /// about to load a session for the first time.
+    fn begin_models_phase(&mut self, hooks: &ProgressHooks<'_>) {
+        if self.models_phase == ModelsPhase::Pending && self.models_pending() {
+            self.models_phase = ModelsPhase::Started;
+            emit_phase(hooks, Phase::LoadModels, PhaseEvent::Started);
+        }
+    }
+
+    /// Close the pair once a load has landed, so a run that loads nothing
+    /// emits no `LoadModels` event at all and a failed load emits no
+    /// `Completed`.
+    fn finish_models_phase(&mut self, hooks: &ProgressHooks<'_>, load_ok: bool) {
+        if load_ok && self.models_phase == ModelsPhase::Started && self.engine.loaded().any() {
+            self.models_phase = ModelsPhase::Done;
+            emit_phase(hooks, Phase::LoadModels, PhaseEvent::Completed);
+        }
+    }
+
     /// Convert an Office document to markdown via office_oxide.
     ///
     /// Associated function: uses no converter state, config, or models.
@@ -2374,11 +2532,36 @@ impl HybridConverter {
     /// Pictures stage into `<work_dir>/<image_output_dir>/office/` and links
     /// rewrite to those relative paths, so the ingest pipeline's
     /// `stage_images` pass promotes them to `okf-asset://` like PDF figures.
-    fn convert_office_staged(&self, path: &Path, work_dir: &Path) -> Result<String> {
+    /// Parsing is [`Phase::Source`]; the staging is [`Phase::Assemble`].
+    fn convert_office_staged(
+        &self,
+        path: &Path,
+        work_dir: &Path,
+        hooks: &ProgressHooks<'_>,
+    ) -> Result<String> {
         use office_oxide::Document;
+        emit_phase(hooks, Phase::Source, PhaseEvent::Started);
         let doc =
             Document::open(path).map_err(|e| BobineError::OfficeOxide(format!("open: {e}")))?;
         let md = doc.to_markdown();
+        emit_phase(hooks, Phase::Source, PhaseEvent::Completed);
+
+        emit_phase(hooks, Phase::Assemble, PhaseEvent::Started);
+        let md = self.stage_office_images(path, work_dir, &doc, md)?;
+        emit_phase(hooks, Phase::Assemble, PhaseEvent::Completed);
+        Ok(md)
+    }
+
+    /// The [`Phase::Assemble`] half of [`Self::convert_office_staged`]:
+    /// collect the package pictures, write them beside the markdown and
+    /// rewrite the links. No-op when `render.extract_images` is off.
+    fn stage_office_images(
+        &self,
+        path: &Path,
+        work_dir: &Path,
+        doc: &office_oxide::Document,
+        md: String,
+    ) -> Result<String> {
         if !self.config.render.extract_images {
             return Ok(md);
         }
@@ -3772,6 +3955,7 @@ impl HybridConverter {
         work_dir: &Path,
         assets: &[EmbeddedAsset],
         structured: &[MathSpan],
+        hooks: &ProgressHooks<'_>,
     ) -> Result<Option<String>> {
         let dpi = self.config.render.render_dpi;
         let img = match render_page_image(pdf, index, dpi) {
@@ -3835,7 +4019,10 @@ impl HybridConverter {
         }
 
         // Layout analysis
-        let regions = self.engine.layout_regions(&img)?;
+        self.begin_models_phase(hooks);
+        let regions = self.engine.layout_regions(&img);
+        self.finish_models_phase(hooks, regions.is_ok());
+        let regions = regions?;
         if regions.is_empty() {
             return Ok(None);
         }
@@ -4283,10 +4470,7 @@ mod tests {
             &temp_dir("never"),
         );
         let pages = std::cell::RefCell::new(0usize);
-        let hooks = ProgressHooks {
-            should_continue: Box::new(|| true),
-            on_page: Box::new(|_, _| *pages.borrow_mut() += 1),
-        };
+        let hooks = ProgressHooks::default().with_on_page(|_, _| *pages.borrow_mut() += 1);
         let out = conv
             .convert_pdf_source(&mut pdf, Path::new("/tmp"), &hooks)
             .unwrap();
@@ -4314,10 +4498,9 @@ mod tests {
             &temp_dir("cancel"),
         );
         let n = std::cell::Cell::new(0usize);
-        let hooks = ProgressHooks {
-            should_continue: Box::new(|| n.get() < 2), // stop before page 3
-            on_page: Box::new(|_, _| n.set(n.get() + 1)),
-        };
+        let hooks = ProgressHooks::default()
+            .with_should_continue(|| n.get() < 2) // stop before page 3
+            .with_on_page(|_, _| n.set(n.get() + 1));
         let out = conv
             .convert_pdf_source(&mut pdf, Path::new("/tmp"), &hooks)
             .unwrap();
@@ -4348,10 +4531,9 @@ mod tests {
             FakePage::from_text("third page words", "Helvetica"),
         ]);
         let n = std::cell::Cell::new(0usize);
-        let hooks = ProgressHooks {
-            should_continue: Box::new(|| n.get() < 1), // stop after page one
-            on_page: Box::new(|_, _| n.set(n.get() + 1)),
-        };
+        let hooks = ProgressHooks::default()
+            .with_should_continue(|| n.get() < 1) // stop after page one
+            .with_on_page(|_, _| n.set(n.get() + 1));
         conv.convert_pdf_source(&mut pdf, &temp_dir("page_count_work"), &hooks)
             .unwrap();
         assert_eq!(n.get(), 1);
@@ -4410,10 +4592,9 @@ mod tests {
             page_words("third page words"),
         ]);
         let n = std::cell::Cell::new(0usize);
-        let hooks = ProgressHooks {
-            should_continue: Box::new(|| n.get() < 1), // stop after page one
-            on_page: Box::new(|_, _| n.set(n.get() + 1)),
-        };
+        let hooks = ProgressHooks::default()
+            .with_should_continue(|| n.get() < 1) // stop after page one
+            .with_on_page(|_, _| n.set(n.get() + 1));
         conv.convert_pdf_source(&mut pdf, &temp_dir("report_cancel"), &hooks)
             .unwrap();
 
@@ -4443,10 +4624,9 @@ mod tests {
             page_words("second page words"),
         ]);
         let n = std::cell::Cell::new(0usize);
-        let hooks = ProgressHooks {
-            should_continue: Box::new(|| n.get() < 1),
-            on_page: Box::new(|_, _| n.set(n.get() + 1)),
-        };
+        let hooks = ProgressHooks::default()
+            .with_should_continue(|| n.get() < 1)
+            .with_on_page(|_, _| n.set(n.get() + 1));
         conv.convert_pdf_source(&mut cancelled_pdf, &dir, &hooks)
             .unwrap();
         assert_eq!(conv.last_report().status, RunStatus::Cancelled);
