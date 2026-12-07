@@ -158,14 +158,30 @@ an optional `cache_dir` (`None` = standard cache).
 ## Quick start (Rust)
 
 ```rust
-use bobine::{ConverterConfig, HybridConverter, RoutingMode};
+use bobine::{ConverterConfig, HybridConverter, ProgressHooks, RenderOpts, RoutingMode};
 
 let mut conv = HybridConverter::new(
-    ConverterConfig { routing_mode: RoutingMode::Surgical, ..Default::default() },
+    ConverterConfig::default().with_routing_mode(RoutingMode::Surgical),
     std::path::Path::new("~/.cache/bobine"),
 );
-let md = conv.convert_pdf(std::path::Path::new("paper.pdf"),
-                          std::path::Path::new("/tmp/out"))?;
+
+// Config groups are `#[non_exhaustive]` (0.11): build with the `with_*`
+// setters. Fields stay `pub`, so mutation keeps working.
+let mut config =
+    ConverterConfig::default().with_render(RenderOpts::default().with_extract_images(false));
+config.render.append_unreferenced_images = false; // direct mutation is fine
+
+// Optional phase progress: (phase, event) around model loading, reading the
+// source, the page loop and assembly — see `Phase` for the contract.
+let seen = std::cell::RefCell::new(Vec::new());
+let hooks = ProgressHooks::default().with_on_phase(|phase, event| {
+    seen.borrow_mut().push((phase.as_str(), event.as_str()));
+});
+let md = conv.convert_pdf_with(
+    std::path::Path::new("paper.pdf"),
+    std::path::Path::new("/tmp/out"),
+    &hooks,
+)?;
 ```
 
 ### Device and precision
@@ -206,6 +222,7 @@ src/
 ├── documents.rs      ConvertedDocument + frontmatter
 ├── runtime.rs        ONNX Runtime discovery (embroider's locator, once per process)
 ├── pipeline.rs       ingest_document / ingest_with_converter (warm) / ProgressHooks
+├── progress.rs       Phase / PhaseEvent — the (phase, event) progress contract
 ├── error.rs          BobineError
 └── py_bindings.rs    PyO3 surface (behind the extension-module feature)
 python/bobine/        Python shim + type stubs + serve.py (import bobine / python -m bobine.serve)

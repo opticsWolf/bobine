@@ -67,7 +67,7 @@ md = conv.convert("notes.md", work_dir="/tmp/out")
 | Symbol | Purpose |
 |---|---|
 | `HybridConverter(config, cache_dir)` | Direct converter: `convert()`, `convert_pdf()`, `recognize_formula()`, `ingest_document()`, `describe()`, `close()` |
-| `HybridConverter.ingest_document(path, out, on_page=, should_continue=)` | Full pipeline on a converter you hold: sessions stay warm across files (0.9) |
+| `HybridConverter.ingest_document(path, out, on_page=, should_continue=, on_phase=)` | Full pipeline on a converter you hold: sessions stay warm across files (0.9) |
 | `HybridConverter.close()` / `with` | Release the ONNX sessions; a closed converter refuses work until you build a new one |
 | `HybridConverter.convert_office(path)` | Office → markdown (associated fn, no staging; `convert()` stages) |
 | `HybridConverter.math_source_report()` | Source counts and warnings from the latest PDF conversion |
@@ -406,6 +406,15 @@ bobine.ingest_document("paper.pdf", "out/",
                        lint_callback=lambda md: (True, md.strip() + "\n"),
                        on_page=lambda i, n: print(f"page {i+1}/{n}"),
                        should_continue=lambda: not cancelled())
+
+# coarse phases (0.11): on_phase(phase, event) with the snake_case names.
+# "load_models" only fires when the run actually loads a session (the fast
+# path and a warm converter emit none); "pages" completes on cancellation
+# and no "completed" follows a failing phase.
+bobine.ingest_document("paper.pdf", "out/",
+                       on_phase=lambda phase, event: print(phase, event))
+# load_models started / completed, source started / completed,
+# pages started / completed, assemble started / completed
 ```
 
 ## Formula accuracy (measured)

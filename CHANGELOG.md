@@ -1,5 +1,115 @@
 # Changelog — bobine
 
+## [Unreleased]
+
+The one-time breaking cleanups of the 0.11 ladder (rung 1 of
+`docs/release_plan_0.10.4_0.11.md`). Conversion behaviour is unchanged: every
+golden file stays byte-identical, and the flattened config (JSON/TOML) form
+still parses exactly as before.
+
+### Breaking changes / migration
+
+- **Config groups are `#[non_exhaustive]`.** `ConverterConfig` and every
+  `*Opts` group (`RoutingOpts`, `ProviderOpts`, `RuntimeOpts`, `RenderOpts`,
+  `ModelOpts`, `RenderHealthOpts`, `TextOpts`, `MathOpts`) can no longer be
+  built with a struct literal from another crate — `..Default::default()`
+  included. Each type has a consuming `with_<field>` setter per public field
+  (plus `with_routing`, `with_providers`, `with_render`, `with_health`,
+  `with_runtime`, `with_models`, `with_text`, `with_math` on
+  `ConverterConfig`). Every field stays `pub`, so reading and mutating
+  (`cfg.render.extract_images = false;`) works as before, and the defaults are
+  unchanged.
+
+  Before:
+
+  ```rust
+  let config = ConverterConfig {
+      routing: RoutingOpts {
+          routing_mode: RoutingMode::Surgical,
+          ..Default::default()
+      },
+      render: RenderOpts {
+          extract_images: false,
+          ..Default::default()
+      },
+      ..Default::default()
+  };
+  ```
+
+  After:
+
+  ```rust
+  let config = ConverterConfig::default()
+      .with_routing(RoutingOpts::default().with_routing_mode(RoutingMode::Surgical))
+      .with_render(RenderOpts::default().with_extract_images(false));
+
+  // Shortcuts for the most used knobs (`render.extract_images`,
+  // `routing.routing_mode`, `routing.use_onnx`):
+  let config = ConverterConfig::default()
+      .with_routing_mode(RoutingMode::Surgical)
+      .with_extract_images(false);
+  ```
+
+- **`ConvertedDocument` is `#[non_exhaustive]`.** It is a result type built
+  inside the crate; read the fields, do not construct it.
+
+- **`ProgressHooks` is `#[non_exhaustive]` and gains a third hook,
+  `on_phase`.** The two existing fields keep their names and types. Build with
+  `ProgressHooks::new()` / `ProgressHooks::default()` and the setters:
+
+  Before:
+
+  ```rust
+  let hooks = ProgressHooks {
+      should_continue: Box::new(|| true),
+      on_page: Box::new(|i, n| eprintln!("{}/{}", i + 1, n)),
+  };
+  ```
+
+  After:
+
+  ```rust
+  let hooks = ProgressHooks::default()
+      .with_should_continue(|| true)
+      .with_on_page(|i, n| eprintln!("{}/{}", i + 1, n));
+  ```
+
+- **New: coarse phase progress (Rust and Python).** `bobine::Phase`
+  (`LoadModels`, `Source`, `Pages`, `Assemble`) and `bobine::PhaseEvent`
+  (`Started`, `Completed`) are new public, `#[non_exhaustive]` enums with
+  `as_str()` and snake_case serde names. `on_phase` gets a `Started` /
+  `Completed` pair per phase, and no `Completed` for a phase that errored; the
+  `Phase` docs state the exact contract per route (the PDF route also emits
+  `LoadModels`, lazily, only when the run actually loads a model — the fast
+  path, `RoutingMode::Never` and a warm converter therefore emit none).
+
+  Rust:
+
+  ```rust
+  let hooks = ProgressHooks::default().with_on_phase(|phase, event| {
+      eprintln!("{} {}", phase.as_str(), event.as_str());
+  });
+  let md = conv.convert_pdf_with(path, work_dir, &hooks)?;
+  ```
+
+  Python (`convert`, `convert_pdf`, `ingest_document`,
+  `convert_to_markdown`, `HybridConverter.ingest_document`):
+
+  ```python
+  md = conv.convert(
+      "paper.pdf", work_dir="/tmp/out",
+      on_phase=lambda phase, event: print(phase, event),
+  )
+  # load_models started / completed, source started / completed,
+  # pages started / completed, assemble started / completed
+  ```
+
+- **Issue kinds are unchanged.** `IssueKind` (`ModelFallback`,
+  `StructuredMathUnreadable`, `ImageExtraction`, `Cancelled`) and
+  `PageIssue` keep their 0.10.4 shape: the review found no wrong name, and
+  both types are `#[non_exhaustive]`, so a variant added later is not a
+  breaking change.
+
 ## 0.10.4 — 2026-12-06
 
 Bug fixes and additive diagnostics; no breaking API change and no change to
