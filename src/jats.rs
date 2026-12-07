@@ -572,7 +572,7 @@ fn blocks_in<'a, 'input>(
 /// roxmltree rejects documents with a DTD; JATS files always carry one
 /// (`<!DOCTYPE article PUBLIC ...>`). Strip the declaration (quote- and
 /// bracket-aware) before parsing. No internal subset is evaluated.
-fn strip_doctype(xml: &str) -> String {
+pub(crate) fn strip_doctype(xml: &str) -> String {
     let Some(start) = xml.find("<!DOCTYPE") else {
         return xml.to_string();
     };

@@ -9,6 +9,7 @@ pub mod documents;
 pub mod engine;
 pub mod error;
 pub mod excel;
+pub mod format;
 pub mod hub_cache;
 pub mod input_limits;
 pub mod jats;
@@ -46,6 +47,7 @@ pub use excel::{
     CellData, CellJson, ExcelDocument, SheetData, convert_excel, excel_to_json, sheets_to_csv,
     sheets_to_markdown,
 };
+pub use format::InputFormat;
 pub use input_limits::MAX_INPUT_FILE_BYTES;
 pub use jats::{JatsDocument, JatsOutput, convert_jats_str};
 #[cfg(feature = "math-export")]

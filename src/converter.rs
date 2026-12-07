@@ -12,6 +12,7 @@ use tracing::{info, warn};
 use crate::config::{ConverterConfig, ImageMode, RoutingMode, TableBackend};
 use crate::engine::OnnxEngine;
 use crate::error::{BobineError, Result};
+use crate::format::{InputFormat, looks_like_jats_article};
 use crate::math_source::{EmbeddedFile, MathOrigin, MathSourceReport, MathSpan};
 use crate::pdf_source::{PdfDocumentSource, PdfSource, SourceChar};
 use crate::progress::{Phase, PhaseEvent};
@@ -1345,38 +1346,6 @@ pub struct RuntimeReport {
     pub passes: Vec<(&'static str, PassReport)>,
 }
 
-/// Conversion path a source file takes.
-///
-/// The one routing decision, shared by [`HybridConverter::convert`] and
-/// [`crate::pipeline::is_supported`]: a folder ingest that says "supported"
-/// must be a file the converter will actually parse.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Route {
-    Pdf,
-    Office,
-    Jats,
-    Text,
-}
-
-/// Extension-based routing (case-insensitive).
-///
-/// Structured source beats the text fallback: `.xml`/`.jats` go to the JATS
-/// parser, which only lends them meaning when the root element is
-/// `<article>` — [`crate::pipeline::is_supported`] sniffs that.
-pub(crate) fn route_for(path: &Path) -> Route {
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_lowercase();
-    match ext.as_str() {
-        "pdf" => Route::Pdf,
-        "docx" | "xlsx" | "pptx" | "doc" | "xls" | "ppt" => Route::Office,
-        "xml" | "jats" => Route::Jats,
-        _ => Route::Text,
-    }
-}
-
 /// Which path produced a page (0.10.4 report detail).
 ///
 /// Private: the public vocabulary is [`crate::report::ConversionReport`]'s
@@ -1466,16 +1435,41 @@ impl HybridConverter {
     /// Convert one document to markdown on this converter.
     ///
     /// The body of the pipeline's free function, on an object the caller
-    /// holds: dispatch by extension (`.pdf` → the ONNX slots, Office →
-    /// office_oxide, text → read as UTF-8) and reuse every session this
-    /// converter already has open. That is what makes a second file cheap
-    /// instead of a model reload.
+    /// holds: dispatch by [`InputFormat::detect`] (PDF → the ONNX slots,
+    /// Office → office_oxide, JATS → its parser, text → read as UTF-8) and
+    /// reuse every session this converter already has open. That is what
+    /// makes a second file cheap instead of a model reload.
     pub fn convert_to_markdown_with(
         &mut self,
         path: &std::path::Path,
         work_dir: &std::path::Path,
         hooks: &ProgressHooks<'_>,
     ) -> crate::error::Result<String> {
+        self.verify_source(path)?;
+        let format = InputFormat::detect(path)?;
+        std::fs::create_dir_all(work_dir)?;
+        self.convert_format(path, format, work_dir, hooks)
+    }
+
+    /// [`Self::convert_to_markdown_with`] on a format the caller detected.
+    ///
+    /// Crate-internal: the ingest pipeline detects once and passes the answer
+    /// on, so one run reads the source prefix once instead of twice.
+    pub(crate) fn convert_to_markdown_as(
+        &mut self,
+        path: &std::path::Path,
+        format: crate::format::InputFormat,
+        work_dir: &std::path::Path,
+        hooks: &ProgressHooks<'_>,
+    ) -> crate::error::Result<String> {
+        self.verify_source(path)?;
+        std::fs::create_dir_all(work_dir)?;
+        self.convert_format(path, format, work_dir, hooks)
+    }
+
+    /// The pipeline entry-point guards: an open converter, an existing source
+    /// inside the size limit.
+    fn verify_source(&self, path: &Path) -> crate::error::Result<()> {
         self.ensure_open()?;
         if !path.is_file() {
             return Err(crate::error::BobineError::Io(std::io::Error::new(
@@ -1483,9 +1477,7 @@ impl HybridConverter {
                 format!("Document not found: {}", path.display()),
             )));
         }
-        crate::input_limits::ensure_input_file_size(path)?;
-        std::fs::create_dir_all(work_dir)?;
-        self.convert_with(path, work_dir, hooks)
+        crate::input_limits::ensure_input_file_size(path)
     }
 
     /// The full ingestion pipeline on this converter (0.9, plan B4).
@@ -1586,22 +1578,43 @@ impl HybridConverter {
     /// The single dispatch point behind [`Self::convert`] (default hooks) and
     /// `convert_to_markdown_with` (caller hooks). It runs no checks of its
     /// own: `convert` keeps its size guard and stays without `ensure_open`
-    /// or `create_dir_all`, which belong to the pipeline entry points.
+    /// or `create_dir_all`, which belong to the pipeline entry points. The
+    /// format comes from [`InputFormat::detect`], the one detection.
     fn convert_with(
         &mut self,
         path: &Path,
         work_dir: &Path,
         hooks: &ProgressHooks<'_>,
     ) -> Result<String> {
+        let format = InputFormat::detect(path)?;
+        self.convert_format(path, format, work_dir, hooks)
+    }
+
+    /// Dispatch one source as a format the caller already detected.
+    ///
+    /// Split from [`Self::convert_with`] so the ingest pipeline can detect
+    /// once and reuse the answer for the page count and the Excel siblings.
+    pub(crate) fn convert_format(
+        &mut self,
+        path: &Path,
+        format: InputFormat,
+        work_dir: &Path,
+        hooks: &ProgressHooks<'_>,
+    ) -> Result<String> {
         // Covers every format: a non-PDF run reports Success with zero pages.
         self.last_report = ConversionReport::default();
-        match route_for(path) {
-            Route::Pdf => self.convert_pdf_with(path, work_dir, hooks),
-            Route::Office => self.convert_office_staged(path, work_dir, hooks),
+        match format {
+            InputFormat::Pdf => self.convert_pdf_with(path, work_dir, hooks),
+            InputFormat::Docx
+            | InputFormat::Xlsx
+            | InputFormat::Pptx
+            | InputFormat::Doc
+            | InputFormat::Xls
+            | InputFormat::Ppt => self.convert_office_staged(path, format, work_dir, hooks),
             // Structured source beats the text fallback: JATS carries
             // MathML/table/figure structure that plain UTF-8 reading
             // would flatten into tag soup.
-            Route::Jats => {
+            InputFormat::Jats => {
                 emit_phase(hooks, Phase::Source, PhaseEvent::Started);
                 let doc = self.convert_jats(path, work_dir)?;
                 emit_phase(hooks, Phase::Source, PhaseEvent::Completed);
@@ -1610,7 +1623,7 @@ impl HybridConverter {
                 emit_phase(hooks, Phase::Assemble, PhaseEvent::Completed);
                 Ok(md)
             }
-            Route::Text => {
+            InputFormat::Text => {
                 emit_phase(hooks, Phase::Source, PhaseEvent::Started);
                 let md = self.convert_text(path)?;
                 emit_phase(hooks, Phase::Source, PhaseEvent::Completed);
@@ -1623,9 +1636,80 @@ impl HybridConverter {
         }
     }
 
+    /// Convert an in-memory document, when its backend takes bytes.
+    ///
+    /// `name` supplies the extension hint for [`InputFormat::detect_bytes`] and
+    /// the `<stem>.md` name JATS stages under `work_dir`; `bytes` is the whole
+    /// source, under the same size limit as a file. JATS and text convert
+    /// today — every other format refuses with
+    /// [`BobineError::UnsupportedFormat`] instead of writing `bytes` to a
+    /// temporary file behind the caller's back (PDF bytes wait until
+    /// `pdf_oxide` can open from memory).
+    ///
+    /// Emits the same phase pairs as the path routes ([`Phase::Source`] and
+    /// [`Phase::Assemble`]) and resets [`Self::last_report`], so a caller sees
+    /// one run either way.
+    pub fn convert_bytes(
+        &mut self,
+        name: &str,
+        bytes: &[u8],
+        work_dir: &Path,
+        hooks: &ProgressHooks<'_>,
+    ) -> Result<String> {
+        crate::input_limits::ensure_input_bytes_size(name, bytes.len() as u64)?;
+        let format = InputFormat::detect_bytes(name, bytes)?;
+        self.last_report = ConversionReport::default();
+        match format {
+            InputFormat::Jats => {
+                emit_phase(hooks, Phase::Source, PhaseEvent::Started);
+                let xml = std::str::from_utf8(bytes).map_err(|e| {
+                    BobineError::UnsupportedFormat(format!(
+                        "{name}: JATS input is not valid UTF-8: {e}"
+                    ))
+                })?;
+                let out = crate::jats::convert_jats_str(xml)?;
+                // Same staging as the path route: the markdown lands in
+                // `work_dir`, which is also where extracted assets go.
+                std::fs::create_dir_all(work_dir)?;
+                let stem = Path::new(name)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("document");
+                let md_path = work_dir.join(format!("{stem}.md"));
+                std::fs::write(&md_path, &out.markdown)?;
+                emit_phase(hooks, Phase::Source, PhaseEvent::Completed);
+                emit_phase(hooks, Phase::Assemble, PhaseEvent::Started);
+                let md = std::fs::read_to_string(&md_path).map_err(BobineError::Io)?;
+                emit_phase(hooks, Phase::Assemble, PhaseEvent::Completed);
+                Ok(md)
+            }
+            InputFormat::Text => {
+                emit_phase(hooks, Phase::Source, PhaseEvent::Started);
+                let md = std::str::from_utf8(bytes)
+                    .map_err(|e| {
+                        BobineError::UnsupportedFormat(format!(
+                            "{name}: text input is not valid UTF-8: {e}"
+                        ))
+                    })?
+                    .to_string();
+                emit_phase(hooks, Phase::Source, PhaseEvent::Completed);
+                emit_phase(hooks, Phase::Assemble, PhaseEvent::Started);
+                emit_phase(hooks, Phase::Assemble, PhaseEvent::Completed);
+                Ok(md)
+            }
+            other => Err(BobineError::UnsupportedFormat(format!(
+                "{name}: converting {other} from bytes is not supported yet; pass a path"
+            ))),
+        }
+    }
+
     /// Text fallback for extensions without a dedicated parser. It rejects known
     /// binary extensions and content classified as binary before reading the full
     /// file as UTF-8.
+    ///
+    /// [`InputFormat::detect`] applies the same check before it reports
+    /// [`InputFormat::Text`], so the dispatcher only gets here for text; the
+    /// guard stays for direct callers.
     pub fn convert_text(&mut self, input: &Path) -> Result<String> {
         crate::input_limits::ensure_input_file_size(input)?;
         if binaryornot_rs::check::is_binary(input, true).map_err(BobineError::Io)? {
@@ -2536,6 +2620,7 @@ impl HybridConverter {
     fn convert_office_staged(
         &self,
         path: &Path,
+        format: InputFormat,
         work_dir: &Path,
         hooks: &ProgressHooks<'_>,
     ) -> Result<String> {
@@ -2547,7 +2632,7 @@ impl HybridConverter {
         emit_phase(hooks, Phase::Source, PhaseEvent::Completed);
 
         emit_phase(hooks, Phase::Assemble, PhaseEvent::Started);
-        let md = self.stage_office_images(path, work_dir, &doc, md)?;
+        let md = self.stage_office_images(path, format, work_dir, &doc, md)?;
         emit_phase(hooks, Phase::Assemble, PhaseEvent::Completed);
         Ok(md)
     }
@@ -2558,6 +2643,7 @@ impl HybridConverter {
     fn stage_office_images(
         &self,
         path: &Path,
+        format: InputFormat,
         work_dir: &Path,
         doc: &office_oxide::Document,
         md: String,
@@ -2565,11 +2651,7 @@ impl HybridConverter {
         if !self.config.render.extract_images {
             return Ok(md);
         }
-        if path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("pptx"))
-        {
+        if format == InputFormat::Pptx {
             let pptx = office_oxide::pptx::PptxDocument::open(path)
                 .map_err(|e| BobineError::OfficeOxide(format!("open pptx images: {e}")))?;
             let slides = crate::office_images::collect_pptx_slide_images(&pptx);
@@ -3805,17 +3887,6 @@ fn splice(md: &str, replacements: &[(String, String)]) -> String {
         result.push_str(&leftovers.join("\n\n"));
     }
     result
-}
-
-/// True when `xml` parses and its root element is JATS `<article>`.
-///
-/// Shared with [`crate::pipeline::is_supported`], which admits `.xml`/`.jats`
-/// on content alone: a generic `<config>`/`<feed>` is not a document.
-pub(crate) fn looks_like_jats_article(xml: &str) -> bool {
-    roxmltree::Document::parse(xml)
-        .ok()
-        .map(|document| document.root_element().tag_name().name() == "article")
-        .unwrap_or(false)
 }
 
 fn math_origin_name(origin: MathOrigin) -> &'static str {
