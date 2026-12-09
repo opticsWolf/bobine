@@ -572,13 +572,17 @@ impl PyHybridConverter {
         Ok(out)
     }
 
-    /// What the last conversion run did: status, page counters, issues.
+    /// What the last conversion run did: status, page counters, issues,
+    /// per-stage timings.
     ///
     /// `status` is `"success"`, `"partial_success"` or `"cancelled"`; `pages_*`
     /// are ints; `issues` is a list of `{"page", "kind", "message"}` where
     /// `kind` is `"model_fallback"`, `"structured_math_unreadable"`,
-    /// `"image_extraction"` or `"cancelled"`. A non-PDF run reports
-    /// `"success"` with zero pages.
+    /// `"image_extraction"` or `"cancelled"`; `stage_timings` is a list of
+    /// `{"stage", "seconds", "calls"}`, one entry per page stage that ran,
+    /// summed over the run and in the order the stages first ran (empty when
+    /// no stage ran: the fast path, text, an attached JATS document). A
+    /// non-PDF run reports `"success"` with zero pages.
     fn last_report<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, pyo3::types::PyDict>> {
         let report = self.inner.last_report();
         let out = pyo3::types::PyDict::new(py);
@@ -598,6 +602,19 @@ impl PyHybridConverter {
             issues.push(d);
         }
         out.set_item("issues", pyo3::types::PyList::new(py, issues)?)?;
+        let mut stage_timings: Vec<Bound<'py, pyo3::types::PyDict>> =
+            Vec::with_capacity(report.stage_timings.len());
+        for timing in &report.stage_timings {
+            let d = pyo3::types::PyDict::new(py);
+            d.set_item("stage", timing.stage.as_str())?;
+            d.set_item("seconds", timing.seconds)?;
+            d.set_item("calls", timing.calls)?;
+            stage_timings.push(d);
+        }
+        out.set_item(
+            "stage_timings",
+            pyo3::types::PyList::new(py, stage_timings)?,
+        )?;
         Ok(out)
     }
 

@@ -71,6 +71,26 @@ class LastReport(unittest.TestCase):
             self.assertEqual(report["pages_done"], 0)
             self.assertEqual(report["issues"], [])
 
+    def test_stage_timings_shape(self):
+        # Per-stage wall-clock totals (0.11): the key is always there, and a
+        # fast-path run reaches no page stage, so it is an empty list.
+        self.assertTrue(FIXTURE.is_file(), FIXTURE)
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            conv = _never_converter(tmp / "cache")
+            conv.convert(str(FIXTURE), str(tmp / "work"))
+
+            report = conv.last_report()
+            self.assertIn("stage_timings", report)
+            self.assertIsInstance(report["stage_timings"], list)
+            self.assertEqual(report["stage_timings"], [])
+
+            # A text file reaches no page stage either.
+            source = tmp / "doc.txt"
+            source.write_text("# Hi\n\nbody\n", encoding="utf-8")
+            conv.convert(str(source), str(tmp / "work2"))
+            self.assertEqual(conv.last_report()["stage_timings"], [])
+
     def test_cancelled_run_is_reported(self):
         self.assertTrue(FIXTURE.is_file(), FIXTURE)
         with tempfile.TemporaryDirectory() as td:

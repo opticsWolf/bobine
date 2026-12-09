@@ -73,6 +73,79 @@ impl IssueKind {
     }
 }
 
+/// One measured stage of the page pipeline (0.11, rung 3).
+///
+/// The full-structure page function is a sequence of `prepare`,
+/// `structured_math`, `gate`, `layout`, `table_prepass`, `region_dispatch` and
+/// `assemble`; the surgical one is `surgical_text_layer`,
+/// `surgical_formula_boxes`, `surgical_crops`, `surgical_recognize` and
+/// `surgical_splice`. Only stages that actually ran on a page appear in
+/// [`ConversionReport::stage_timings`].
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Stage {
+    /// Full-structure: render the page and read its media box.
+    Prepare,
+    /// Full-structure: the render-health gate, with the page text layer and
+    /// line height it judges.
+    Gate,
+    /// Full-structure: text-layer math boxes, minus what tagged math covers.
+    StructuredMath,
+    /// Full-structure: layout regions, figure dedup, glyph ownership.
+    Layout,
+    /// Full-structure: POTATR page-level table pre-pass.
+    TablePrepass,
+    /// Full-structure: per-region dispatch (caption, table, formula, figure,
+    /// text) and seam repair.
+    RegionDispatch,
+    /// Full-structure: trailing tables, block join, final cleanup.
+    Assemble,
+    /// Surgical: the fast text layer the formulas are spliced into.
+    SurgicalTextLayer,
+    /// Surgical: formula-box detection (math fonts, layout fallback).
+    SurgicalFormulaBoxes,
+    /// Surgical: formula crop rendering.
+    SurgicalCrops,
+    /// Surgical: formula recognition.
+    SurgicalRecognize,
+    /// Surgical: splice the recognized formulas into the text layer.
+    SurgicalSplice,
+}
+
+impl Stage {
+    /// Snake-case name (`"prepare"`, `"surgical_text_layer"`, …) — the same
+    /// words serde emits.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Stage::Prepare => "prepare",
+            Stage::Gate => "gate",
+            Stage::StructuredMath => "structured_math",
+            Stage::Layout => "layout",
+            Stage::TablePrepass => "table_prepass",
+            Stage::RegionDispatch => "region_dispatch",
+            Stage::Assemble => "assemble",
+            Stage::SurgicalTextLayer => "surgical_text_layer",
+            Stage::SurgicalFormulaBoxes => "surgical_formula_boxes",
+            Stage::SurgicalCrops => "surgical_crops",
+            Stage::SurgicalRecognize => "surgical_recognize",
+            Stage::SurgicalSplice => "surgical_splice",
+        }
+    }
+}
+
+/// How long one stage took in the last run, summed over the pages it ran on.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
+pub struct StageTiming {
+    /// Which stage.
+    pub stage: Stage,
+    /// Wall-clock seconds spent in it across the run.
+    pub seconds: f64,
+    /// How many times it ran (one call per page that reached it).
+    pub calls: usize,
+}
+
 /// One page-level issue from the last run.
 #[non_exhaustive]
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
@@ -118,6 +191,35 @@ pub struct ConversionReport {
     pub pages_full_structure: usize,
     /// Page-level issues, in page order.
     pub issues: Vec<PageIssue>,
+    /// Per-stage wall-clock totals (0.11): one entry per stage that ran,
+    /// summed over pages, in the order the stages first ran. Empty for a run
+    /// that never reached a stage (a fast-path run, a text file, an attached
+    /// JATS document).
+    pub stage_timings: Vec<StageTiming>,
+}
+
+impl ConversionReport {
+    /// Fold one stage call's elapsed time into the run totals: the entry for
+    /// `stage` gains the seconds and one call, or a new entry is appended.
+    ///
+    /// Crate-internal — the report is written by the converter only.
+    pub(crate) fn record_stage(&mut self, stage: Stage, seconds: f64) {
+        match self
+            .stage_timings
+            .iter_mut()
+            .find(|timing| timing.stage == stage)
+        {
+            Some(timing) => {
+                timing.seconds += seconds;
+                timing.calls += 1;
+            }
+            None => self.stage_timings.push(StageTiming {
+                stage,
+                seconds,
+                calls: 1,
+            }),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -162,7 +264,68 @@ mod tests {
         assert_eq!(report.status, RunStatus::Success);
         assert_eq!(report.pages_total, 0);
         assert!(report.issues.is_empty());
+        assert!(report.stage_timings.is_empty());
         assert_eq!(RunStatus::default().as_str(), "success");
         assert_eq!(IssueKind::default().as_str(), "model_fallback");
+    }
+
+    #[test]
+    fn stage_names_match_the_serialized_words() {
+        let stages = [
+            (Stage::Prepare, "prepare"),
+            (Stage::Gate, "gate"),
+            (Stage::StructuredMath, "structured_math"),
+            (Stage::Layout, "layout"),
+            (Stage::TablePrepass, "table_prepass"),
+            (Stage::RegionDispatch, "region_dispatch"),
+            (Stage::Assemble, "assemble"),
+            (Stage::SurgicalTextLayer, "surgical_text_layer"),
+            (Stage::SurgicalFormulaBoxes, "surgical_formula_boxes"),
+            (Stage::SurgicalCrops, "surgical_crops"),
+            (Stage::SurgicalRecognize, "surgical_recognize"),
+            (Stage::SurgicalSplice, "surgical_splice"),
+        ];
+        for (stage, word) in stages {
+            assert_eq!(stage.as_str(), word);
+            assert_eq!(serde_json::to_value(stage).unwrap(), word);
+        }
+        let timing = StageTiming {
+            stage: Stage::Layout,
+            seconds: 1.5,
+            calls: 2,
+        };
+        let json = serde_json::to_value(timing).unwrap();
+        assert_eq!(json["stage"], "layout");
+        assert_eq!(json["seconds"], 1.5);
+        assert_eq!(json["calls"], 2);
+    }
+
+    #[test]
+    fn record_stage_sums_per_stage_in_first_run_order() {
+        let mut report = ConversionReport::default();
+        report.record_stage(Stage::Prepare, 0.25);
+        report.record_stage(Stage::Gate, 0.5);
+        report.record_stage(Stage::Prepare, 0.75);
+
+        assert_eq!(
+            report.stage_timings,
+            vec![
+                StageTiming {
+                    stage: Stage::Prepare,
+                    seconds: 1.0,
+                    calls: 2,
+                },
+                StageTiming {
+                    stage: Stage::Gate,
+                    seconds: 0.5,
+                    calls: 1,
+                },
+            ],
+            "one entry per stage, summed, in first-run order"
+        );
+        assert!(
+            report.stage_timings[0].seconds > report.stage_timings[1].seconds,
+            "totals accumulate, they do not overwrite"
+        );
     }
 }

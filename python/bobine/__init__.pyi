@@ -266,7 +266,10 @@ class HybridConverter:
         "pages_fast", "pages_surgical", "pages_full_structure", "issues"
         (list of {"page", "kind", "message"} where kind is
         "model_fallback", "structured_math_unreadable", "image_extraction"
-        or "cancelled")}. A non-PDF run reports "success" with zero pages.
+        or "cancelled"), "stage_timings" (list of {"stage", "seconds",
+        "calls"} — one entry per page stage that ran, summed over the run
+        and in the order the stages first ran, empty when no stage ran)}.
+        A non-PDF run reports "success" with zero pages.
         '''
         ...
     def close(self) -> None: ...
