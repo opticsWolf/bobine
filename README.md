@@ -336,8 +336,9 @@ candidates. `/Alt` remains descriptive text, not formula input. The latest
 conversion's source counts and warnings are available from
 `HybridConverter.math_source_report()`; `last_report()` says how the latest
 run went (`success`, `partial_success` or `cancelled`, pages per routing path,
-and a per-page issue for every ONNX fallback, image-extraction failure or
-unreadable tagged math), and `gate_stats()` gives the render-gate counters.
+a per-page issue for every ONNX fallback, image-extraction failure or
+unreadable tagged math, and per-stage timings for the page stages that ran),
+and `gate_stats()` gives the render-gate counters.
 All three describe the most recent run only. KaTeX validation is enabled in the
 published Python wheels; it is opt-in for Rust builds with `math-validate`.
 Rust callers can opt into `math-export` and use `render_math_markup` to render

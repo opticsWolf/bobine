@@ -2,10 +2,12 @@
 
 ## [Unreleased]
 
-The 0.11 ladder's first two rungs. Rung 1 (below, "Breaking changes /
+The 0.11 ladder's first three rungs. Rung 1 (below, "Breaking changes /
 migration") is the one-time breaking cleanup: the flattened config (JSON/TOML)
 form still parses exactly as before. Rung 2 ("Added" / "Behaviour changes") is
-additive — no existing public item changed shape or meaning. Goldens stay
+additive — no existing public item changed shape or meaning. Rung 3 splits the
+two page functions into named stages and reports their wall-clock time: new
+types and one new report field, no output change. Goldens stay
 byte-identical; the behaviour changes are in *which* files route to which
 parser, and each one is listed.
 
@@ -44,6 +46,22 @@ parser, and each one is listed.
   binary under `.txt`, a PDF under `.txt`, a ZIP under `.txt`, a truncated
   `.pdf`, `detect_bytes` agreeing with `detect` on every fixture, and the
   `convert_bytes` routes; `python/tests/test_source.py` covers the bindings.
+- **Per-stage timings in `ConversionReport` (rung 3).** `bobine::Stage`
+  (`prepare`, `gate`, `structured_math`, `layout`, `table_prepass`,
+  `region_dispatch`, `assemble`, `surgical_text_layer`,
+  `surgical_formula_boxes`, `surgical_crops`, `surgical_recognize`,
+  `surgical_splice`) with `as_str()`, `bobine::StageTiming`
+  (`stage` / `seconds` / `calls`), and the new
+  `ConversionReport::stage_timings: Vec<StageTiming>`: the per-run wall-clock
+  total of every page stage that ran, one entry per stage, in first-run order,
+  summed over pages. Both types are `#[non_exhaustive]` and serialize as
+  snake_case; the field is additive because the report already was. Empty on a
+  run that reaches no page stage (fast path, text, an attached JATS document).
+  Python's `last_report()` gains `"stage_timings"`: a list of
+  `{"stage", "seconds", "calls"}`. **The split is internal — output is
+  unchanged**: `full_structure_page_markdown` and `surgical_page_markdown` keep
+  their signatures and now call the named stages in the order the single body
+  ran them, so every fixture's Markdown stays byte-identical.
 
 ### Behaviour changes
 
