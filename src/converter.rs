@@ -1315,62 +1315,15 @@ fn repair_seams(
     let pad_px = 8.0 * scale; // tolerance around each layout box (px)
     let mut homeless = 0usize;
     for line in cluster_lines(page_chars, &unowned) {
-        let lx0 = line
-            .iter()
-            .map(|&i| page_chars[i].bbox.x)
-            .fold(f32::INFINITY, f32::min);
-        let ly0 = line
-            .iter()
-            .map(|&i| page_chars[i].bbox.y)
-            .fold(f32::INFINITY, f32::min);
-        let lx1 = line
-            .iter()
-            .map(|&i| page_chars[i].bbox.x + page_chars[i].bbox.width)
-            .fold(f32::NEG_INFINITY, f32::max);
-        let ly1 = line
-            .iter()
-            .map(|&i| page_chars[i].bbox.y + page_chars[i].bbox.height)
-            .fold(f32::NEG_INFINITY, f32::max);
-        let cx = (lx0 + lx1) * 0.5 * scale;
-        let cy = (ly0 + ly1) * 0.5 * scale;
-        // Regions whose PADDED box contains the line center; nearest
-        // vertical edge wins (seams are mostly horizontal slivers).
-        let mut best: Option<(f32, usize)> = None;
-        for (ri, region) in sorted.iter().enumerate() {
-            if region_claim_priority(&region.label) == CLAIM_NONE {
-                continue;
-            }
-            if cx >= region.x0 - pad_px
-                && cx <= region.x1 + pad_px
-                && cy >= region.y0 - pad_px
-                && cy <= region.y1 + pad_px
-            {
-                let d = if cy < region.y0 {
-                    region.y0 - cy
-                } else if cy > region.y1 {
-                    cy - region.y1
-                } else {
-                    0.0
-                };
-                if best.map_or(true, |(bd, _)| d < bd) {
-                    best = Some((d, ri));
-                }
-            }
-        }
-        match best {
-            Some((_, ri)) => {
+        let (cx, cy) = line_center_px(page_chars, &line, scale);
+        match nearest_seam_region(sorted, cx, cy, pad_px) {
+            Some(ri) => {
                 region_lines[ri].push(line);
                 // Re-sort this region's lines back into reading order.
                 region_lines[ri].sort_by(|a, b| {
-                    let ay = a
-                        .iter()
-                        .map(|&i| page_chars[i].bbox.y)
-                        .fold(f32::INFINITY, f32::min);
-                    let by = b
-                        .iter()
-                        .map(|&i| page_chars[i].bbox.y)
-                        .fold(f32::INFINITY, f32::min);
-                    ay.partial_cmp(&by).unwrap_or(std::cmp::Ordering::Equal)
+                    line_top(page_chars, a)
+                        .partial_cmp(&line_top(page_chars, b))
+                        .unwrap_or(std::cmp::Ordering::Equal)
                 });
             }
             None => {
@@ -1390,6 +1343,67 @@ fn repair_seams(
         );
     }
 }
+
+/// Topmost glyph edge of a line (page points): the reading-order sort key.
+fn line_top(page_chars: &[SourceChar], line: &[usize]) -> f32 {
+    line.iter()
+        .map(|&i| page_chars[i].bbox.y)
+        .fold(f32::INFINITY, f32::min)
+}
+
+/// Center of a line's glyph bounding box, in render pixels.
+fn line_center_px(page_chars: &[SourceChar], line: &[usize], scale: f32) -> (f32, f32) {
+    let x0 = line
+        .iter()
+        .map(|&i| page_chars[i].bbox.x)
+        .fold(f32::INFINITY, f32::min);
+    let y0 = line_top(page_chars, line);
+    let x1 = line
+        .iter()
+        .map(|&i| page_chars[i].bbox.x + page_chars[i].bbox.width)
+        .fold(f32::NEG_INFINITY, f32::max);
+    let y1 = line
+        .iter()
+        .map(|&i| page_chars[i].bbox.y + page_chars[i].bbox.height)
+        .fold(f32::NEG_INFINITY, f32::max);
+    ((x0 + x1) * 0.5 * scale, (y0 + y1) * 0.5 * scale)
+}
+
+/// The claiming region whose box, padded by `pad_px`, contains the point
+/// `(cx, cy)`; the nearest vertical edge wins (seams are mostly horizontal
+/// slivers), and the first region wins a tie.
+fn nearest_seam_region(
+    sorted: &[crate::rapid_layout::LayoutRegion],
+    cx: f32,
+    cy: f32,
+    pad_px: f32,
+) -> Option<usize> {
+    let mut best: Option<(f32, usize)> = None;
+    for (ri, region) in sorted.iter().enumerate() {
+        if region_claim_priority(&region.label) == CLAIM_NONE {
+            continue;
+        }
+        let inside = cx >= region.x0 - pad_px
+            && cx <= region.x1 + pad_px
+            && cy >= region.y0 - pad_px
+            && cy <= region.y1 + pad_px;
+        if !inside {
+            continue;
+        }
+        let d = if cy < region.y0 {
+            region.y0 - cy
+        } else if cy > region.y1 {
+            cy - region.y1
+        } else {
+            0.0
+        };
+        if best.map_or(true, |(bd, _)| d < bd) {
+            best = Some((d, ri));
+        }
+    }
+    best.map(|(_, ri)| ri)
+}
+
 /// Assign WHOLE LINES, not glyphs: cluster all owned glyphs into visual
 /// lines first, then give each line to its majority owner. Per-glyph
 /// ownership alone can switch regions mid-line where two model boxes

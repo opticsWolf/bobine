@@ -265,6 +265,15 @@ Each behind a feature where it adds dependencies.
 | `HybridConverter.full_structure_page_markdown` | 22 | 248 | 22 |
 | `HybridConverter.surgical_page_markdown` | 15 | 115 | 13 |
 
+After rung 3 (2026-12-09): `math_blocks` 28 → 4, `full_structure_page_markdown`
+22 → 4, `surgical_page_markdown` 15 → 3, `repair_seams` 13 → below 10; every new
+stage function and helper is 11 or below (`fs_region_dispatch` 11). Rungs 1–2
+changed the API, not these numbers. Still above 12 in `converter.rs`, outside
+the rung-3 scope: `extract_embedded_math_sources` 25, `split_section_prefix` 19,
+`math_boxes_from_chars` 18 (a callee of the structured-math and surgical box
+stages), `structured_math_for_page` 17, `interleave_images` 16,
+`convert_pdf_source` 16.
+
 Re-run after each rung:
 
 ```bash
