@@ -949,204 +949,342 @@ fn math_blocks(
     page_math_boxes: &mut Vec<Rect>,
     ocr_spans: &mut usize,
 ) -> Result<Vec<String>> {
-    let lines = &ctx.region_lines[ri];
-    let region = &ctx.sorted[ri];
-    let line_height = ctx.line_height;
-    let page_index = ctx.page_index;
-    let mut out: Vec<String> = Vec::new();
     let page_h_px = ctx.img.height() as f64;
     let page_px = ctx.img.width() as f64 * page_h_px;
     // region coords are already render pixels - no extra scale
-    let w_px = (region.x1 - region.x0) as f64;
-    let h_px = (region.y1 - region.y0) as f64;
-    let plausible = h_px <= 0.25 * page_h_px && w_px * h_px <= 0.15 * page_px;
+    let (w_px, h_px) = region_size_px(&ctx.sorted[ri]);
+    let plausible = formula_region_plausible(w_px, h_px, page_px, page_h_px);
 
     // Hybrid refinement (born-digital pages): intersect the layout formula
     // region with text-layer math boxes. The layout model localizes
     // formulas only at paragraph granularity; glyph geometry pins the
     // actual equation strips. Region prose is kept and formulas are
     // spliced in, mirroring SURGICAL mode.
-    let margin = 6.0_f32;
-    let refined: Vec<Rect> = page_math_boxes
-        .iter()
-        .copied()
-        .filter(|b| {
-            let cx = b.x + b.width / 2.0;
-            let cy = b.y + b.height / 2.0;
-            cx >= bbox.x - margin
-                && cx <= bbox.x + bbox.width + margin
-                && cy >= bbox.y - margin
-                && cy <= bbox.y + bbox.height + margin
-        })
-        .collect();
-    if !refined.is_empty() {
-        // consume so overlapping regions cannot re-emit them
-        let taken = refined.clone();
-        page_math_boxes.retain(|b| !taken.iter().any(|t| t.x == b.x && t.y == b.y));
-    }
-
-    if std::env::var("BOB_DEBUG_HYBRID").is_ok() {
-        eprintln!(
-            "HYBRID p{} region pt=({:.0},{:.0},{:.0},{:.0}) mathboxes={} refined={}",
-            page_index + 1,
-            bbox.x,
-            bbox.y,
-            bbox.width,
-            bbox.height,
-            page_math_boxes.len(),
-            refined.len()
-        );
-        for b in page_math_boxes.iter().take(10) {
-            eprintln!(
-                "  mb x={:.0} y={:.0} w={:.0} h={:.0}",
-                b.x, b.y, b.width, b.height
-            );
-        }
-    }
-    if !refined.is_empty() {
-        let text = region_lines_to_text(ctx.page_chars, lines);
-        let mut reps: Vec<(String, String)> = Vec::new();
-        // Fewer, better crops: gate members first (unchanged semantics —
-        // nothing previously skipped gets decoded), then cluster
-        // same-line whitespace-separated survivors so each cluster costs
-        // one decode. The first member's needle takes the merged LaTeX;
-        // absorbed members' needles are deleted (the merged decode covers
-        // them); inter-box prose never enters a cluster, so positioning
-        // is preserved.
-        let gated: Vec<Rect> = refined
-            .iter()
-            .copied()
-            .filter(|rb| {
-                // Gate 1: skip labels ("(4)"), artifacts and tiny
-                // inline fragments - splicing them is pure noise.
-                if rb.width < 40.0 {
-                    return false;
-                }
-                // Gate 2: display-style boxes only. Boxes taller
-                // than ~3 lines are merged blobs of display
-                // equations interleaved with inline-math prose
-                // lines; cropping them yields garbage.
-                let display = rb.height > 1.6 * line_height
-                    || rb.width > ctx.config.text.formula_inline_max_width_pts as f32;
-                display && rb.height <= 3.0 * line_height
-            })
-            .collect();
-        for cluster in cluster_math_boxes(&gated, ctx.page_chars, line_height) {
-            // Glyph-tight boxes: no padding, padding only bleeds
-            // neighbouring text lines into the crop.
-            let t_rec = std::time::Instant::now();
-            let crop_res = crop_image(ctx.img, cluster.bounds, ctx.dpi, 0.0);
-            if std::env::var("BOB_DEBUG_HYBRID").is_ok() {
-                eprintln!(
-                    "HYBRID-crop p{} w={:.0} h={:.0} (lh={:.1}) members={}",
-                    page_index + 1,
-                    cluster.bounds.width,
-                    cluster.bounds.height,
-                    line_height,
-                    cluster.members.len(),
-                );
-            }
-            if let Some(crop) = crop_res {
-                if crop.width() < 4 || crop.height() < 4 {
-                    continue;
-                }
-                let p = ctx.work_dir.join(format!(
-                    "_reg_hf_{}_{}.png",
-                    page_index,
-                    block_no + reps.len()
-                ));
-                if crop.save(&p).is_ok() {
-                    // Token budget proportional to crop area: a mis-cropped
-                    // sliver cannot contain a large equation, and the cap
-                    // turns runaway decodes (measured: 2600 chars / 28 s
-                    // from a 153x30pt fragment) into fast failures.
-                    let budget = ((cluster.bounds.width * cluster.bounds.height) / 40.0)
-                        .clamp(64.0, 512.0) as usize;
-                    if let Some(latex) = engine.recognize_formula_capped(&p, budget)? {
-                        let Some(latex) = sanitize_ocr_latex(ctx.config, &latex) else {
-                            continue;
-                        };
-                        if std::env::var("BOB_DEBUG_HYBRID").is_ok() {
-                            eprintln!("HYBRID-png {}", p.display());
-                            eprintln!(
-                                "HYBRID-ocr p{} {} chars in {:?}",
-                                page_index + 1,
-                                latex.len(),
-                                t_rec.elapsed()
-                            );
-                        }
-                        if plausible_display_latex(&latex) {
-                            if let Some((first, rest)) = cluster.members.split_first() {
-                                let needle = region_text(pdf, page_index, *first);
-                                reps.push((needle, format!("$$\n{}\n$$", latex)));
-                                *ocr_spans += 1;
-                                for m in rest {
-                                    reps.push((region_text(pdf, page_index, *m), String::new()));
-                                }
-                            }
-                        } else if std::env::var("BOB_DEBUG_HYBRID").is_ok() {
-                            eprintln!("HYBRID-reject p{} {:?}", page_index + 1, latex);
-                        }
-                    }
-                }
-            }
-        }
-        if !text.trim().is_empty() {
-            out.push(splice(&text, &reps));
-            return Ok(out);
-        }
-        if !reps.is_empty() {
-            for (_, wrapped) in reps {
-                out.push(wrapped);
-            }
-            return Ok(out);
-        }
+    let refined = refined_math_boxes(page_math_boxes, bbox);
+    debug_math_boxes(ctx.page_index, bbox, page_math_boxes, &refined);
+    if !refined.is_empty()
+        && let Some(blocks) =
+            refined_strip_blocks(ctx, pdf, engine, ri, block_no, &refined, ocr_spans)?
+    {
+        return Ok(blocks);
     }
 
     // Fallback (scans / no text layer): TexTeller on the whole region crop,
     // unless the box is implausibly large - a full autoregressive decode of
     // body text costs tens of seconds and yields garbage LaTeX.
     if !plausible {
-        tracing::warn!(
-            "page {}: implausible {} region ({:.0}x{:.0}px, {:.0}% of page); treating as text",
-            page_index + 1,
-            region.label,
-            w_px,
-            h_px,
-            100.0 * (w_px * h_px) / page_px
-        );
-        let text = region_lines_to_text(ctx.page_chars, lines);
-        if !text.trim().is_empty() {
-            out.push(text);
-        }
-        return Ok(out);
+        return Ok(implausible_region_blocks(ctx, ri, w_px, h_px, page_px));
     }
+    if let Some(blocks) = whole_region_blocks(ctx, engine, ri, bbox, block_no, ocr_spans)? {
+        return Ok(blocks);
+    }
+    Ok(Vec::new())
+}
+
+/// Extent of one layout region in render pixels. Region coords carry the
+/// render scale already, so no extra scale factor applies.
+fn region_size_px(region: &LayoutRegion) -> (f64, f64) {
+    (
+        (region.x1 - region.x0) as f64,
+        (region.y1 - region.y0) as f64,
+    )
+}
+
+/// A formula region is worth a whole-crop autoregressive decode only when it
+/// is at most a quarter of the page height and covers at most 15% of the page
+/// area - anything larger is body text the layout model mislabeled.
+fn formula_region_plausible(w_px: f64, h_px: f64, page_px: f64, page_h_px: f64) -> bool {
+    h_px <= 0.25 * page_h_px && w_px * h_px <= 0.15 * page_px
+}
+
+/// Slack (points) around the layout region in which a text-layer math box
+/// center still counts as belonging to that region.
+const MATH_BOX_MARGIN_PTS: f32 = 6.0;
+
+/// Text-layer math boxes whose centers fall inside `bbox` grown by
+/// `MATH_BOX_MARGIN_PTS`. Claimed boxes are consumed from `page_math_boxes`
+/// so overlapping regions cannot re-emit them.
+fn refined_math_boxes(page_math_boxes: &mut Vec<Rect>, bbox: Rect) -> Vec<Rect> {
+    let refined: Vec<Rect> = page_math_boxes
+        .iter()
+        .copied()
+        .filter(|b| math_box_belongs(b, bbox, MATH_BOX_MARGIN_PTS))
+        .collect();
+    if !refined.is_empty() {
+        // consume so overlapping regions cannot re-emit them
+        let taken = refined.clone();
+        page_math_boxes.retain(|b| !taken.iter().any(|t| t.x == b.x && t.y == b.y));
+    }
+    refined
+}
+
+/// True when the box center lies inside the region box grown by `margin`.
+fn math_box_belongs(b: &Rect, bbox: Rect, margin: f32) -> bool {
+    let cx = b.x + b.width / 2.0;
+    let cy = b.y + b.height / 2.0;
+    cx >= bbox.x - margin
+        && cx <= bbox.x + bbox.width + margin
+        && cy >= bbox.y - margin
+        && cy <= bbox.y + bbox.height + margin
+}
+
+/// `BOB_DEBUG_HYBRID` trace of the refinement: the region box, how many
+/// text-layer math boxes are left on the page after consumption, how many
+/// this region claimed, and the first few survivors.
+fn debug_math_boxes(page_index: usize, bbox: Rect, page_math_boxes: &[Rect], refined: &[Rect]) {
+    if std::env::var("BOB_DEBUG_HYBRID").is_err() {
+        return;
+    }
+    eprintln!(
+        "HYBRID p{} region pt=({:.0},{:.0},{:.0},{:.0}) mathboxes={} refined={}",
+        page_index + 1,
+        bbox.x,
+        bbox.y,
+        bbox.width,
+        bbox.height,
+        page_math_boxes.len(),
+        refined.len()
+    );
+    for b in page_math_boxes.iter().take(10) {
+        eprintln!(
+            "  mb x={:.0} y={:.0} w={:.0} h={:.0}",
+            b.x, b.y, b.width, b.height
+        );
+    }
+}
+
+/// Refined-strip path: gate the region's text-layer math boxes, cluster the
+/// survivors so each cluster costs one decode, decode the crops and splice the
+/// LaTeX into the region's prose. `None` when nothing was decoded, so the
+/// caller can fall through to the whole-region paths.
+fn refined_strip_blocks(
+    ctx: &RegionCtx<'_>,
+    pdf: &mut dyn PdfSource,
+    engine: &mut OnnxEngine,
+    ri: usize,
+    block_no: usize,
+    refined: &[Rect],
+    ocr_spans: &mut usize,
+) -> Result<Option<Vec<String>>> {
+    let line_height = ctx.line_height;
+    let page_index = ctx.page_index;
+    let mut reps: Vec<(String, String)> = Vec::new();
+    // Fewer, better crops: gate members first (unchanged semantics —
+    // nothing previously skipped gets decoded), then cluster
+    // same-line whitespace-separated survivors so each cluster costs
+    // one decode. The first member's needle takes the merged LaTeX;
+    // absorbed members' needles are deleted (the merged decode covers
+    // them); inter-box prose never enters a cluster, so positioning
+    // is preserved.
+    let gated = gated_math_members(
+        refined,
+        line_height,
+        ctx.config.text.formula_inline_max_width_pts as f32,
+    );
+    for cluster in cluster_math_boxes(&gated, ctx.page_chars, line_height) {
+        let strip_no = block_no + reps.len();
+        let Some(latex) = recognize_cluster_latex(ctx, engine, &cluster, strip_no)? else {
+            continue;
+        };
+        if let Some((first, rest)) = cluster.members.split_first() {
+            let needle = region_text(pdf, page_index, *first);
+            reps.push((needle, format!("$$\n{}\n$$", latex)));
+            *ocr_spans += 1;
+            for m in rest {
+                reps.push((region_text(pdf, page_index, *m), String::new()));
+            }
+        }
+    }
+    Ok(splice_refined_text(ctx, ri, reps))
+}
+
+/// Emit the refined strip: the region's prose with the decoded formulas
+/// spliced in, or - when the region has no text layer at all - the bare
+/// LaTeX blocks. `None` when there is neither prose nor LaTeX.
+fn splice_refined_text(
+    ctx: &RegionCtx<'_>,
+    ri: usize,
+    reps: Vec<(String, String)>,
+) -> Option<Vec<String>> {
+    let text = region_lines_to_text(ctx.page_chars, &ctx.region_lines[ri]);
+    if !text.trim().is_empty() {
+        return Some(vec![splice(&text, &reps)]);
+    }
+    if reps.is_empty() {
+        return None;
+    }
+    Some(reps.into_iter().map(|(_, wrapped)| wrapped).collect())
+}
+
+/// Gate the refined members before cropping: gate 1 skips labels ("(4)"),
+/// artifacts and tiny inline fragments - splicing them is pure noise; gate 2
+/// keeps display-style boxes only.
+fn gated_math_members(refined: &[Rect], line_height: f32, inline_max_width: f32) -> Vec<Rect> {
+    refined
+        .iter()
+        .copied()
+        .filter(|rb| display_math_member(rb, line_height, inline_max_width))
+        .collect()
+}
+
+/// Boxes taller than ~3 lines are merged blobs of display equations
+/// interleaved with inline-math prose lines, and cropping them yields
+/// garbage; boxes never wider than the inline-math threshold and no taller
+/// than 1.6 lines are inline fragments, not display strips.
+fn display_math_member(rb: &Rect, line_height: f32, inline_max_width: f32) -> bool {
+    if rb.width < 40.0 {
+        return false;
+    }
+    let display = rb.height > 1.6 * line_height || rb.width > inline_max_width;
+    display && rb.height <= 3.0 * line_height
+}
+
+/// Crop, save, decode and sanitize one clustered formula strip. `None` when
+/// the crop is unusable, the decode is empty, sanitizing drops it, or the
+/// LaTeX is implausible (prose hallucinated from a garbage crop).
+fn recognize_cluster_latex(
+    ctx: &RegionCtx<'_>,
+    engine: &mut OnnxEngine,
+    cluster: &MathCluster,
+    strip_no: usize,
+) -> Result<Option<String>> {
+    let t_rec = std::time::Instant::now();
+    let Some((p, budget)) = save_cluster_crop(ctx, cluster, strip_no) else {
+        return Ok(None);
+    };
+    let Some(latex) = engine.recognize_formula_capped(&p, budget)? else {
+        return Ok(None);
+    };
+    let Some(latex) = sanitize_ocr_latex(ctx.config, &latex) else {
+        return Ok(None);
+    };
+    if std::env::var("BOB_DEBUG_HYBRID").is_ok() {
+        eprintln!("HYBRID-png {}", p.display());
+        eprintln!(
+            "HYBRID-ocr p{} {} chars in {:?}",
+            ctx.page_index + 1,
+            latex.len(),
+            t_rec.elapsed()
+        );
+    }
+    if plausible_display_latex(&latex) {
+        return Ok(Some(latex));
+    }
+    if std::env::var("BOB_DEBUG_HYBRID").is_ok() {
+        eprintln!("HYBRID-reject p{} {:?}", ctx.page_index + 1, latex);
+    }
+    Ok(None)
+}
+
+/// Glyph-tight cluster crop - no padding, which would only bleed neighbouring
+/// text lines into the crop - saved under the page work dir, with the decode
+/// budget its area allows.
+fn save_cluster_crop(
+    ctx: &RegionCtx<'_>,
+    cluster: &MathCluster,
+    strip_no: usize,
+) -> Option<(PathBuf, usize)> {
+    let crop_res = crop_image(ctx.img, cluster.bounds, ctx.dpi, 0.0);
+    if std::env::var("BOB_DEBUG_HYBRID").is_ok() {
+        eprintln!(
+            "HYBRID-crop p{} w={:.0} h={:.0} (lh={:.1}) members={}",
+            ctx.page_index + 1,
+            cluster.bounds.width,
+            cluster.bounds.height,
+            ctx.line_height,
+            cluster.members.len(),
+        );
+    }
+    let crop = crop_res?;
+    if crop.width() < 4 || crop.height() < 4 {
+        return None;
+    }
+    let p = ctx
+        .work_dir
+        .join(format!("_reg_hf_{}_{}.png", ctx.page_index, strip_no));
+    if crop.save(&p).is_err() {
+        return None;
+    }
+    Some((p, crop_decode_budget(cluster.bounds)))
+}
+
+/// Token budget proportional to crop area: a mis-cropped sliver cannot
+/// contain a large equation, and the cap turns runaway decodes (measured:
+/// 2600 chars / 28 s from a 153x30pt fragment) into fast failures.
+fn crop_decode_budget(bounds: Rect) -> usize {
+    ((bounds.width * bounds.height) / 40.0).clamp(64.0, 512.0) as usize
+}
+
+/// Implausibly large formula box: a full autoregressive decode of body text
+/// costs tens of seconds and yields garbage LaTeX, so warn and treat the
+/// region as text instead.
+fn implausible_region_blocks(
+    ctx: &RegionCtx<'_>,
+    ri: usize,
+    w_px: f64,
+    h_px: f64,
+    page_px: f64,
+) -> Vec<String> {
+    tracing::warn!(
+        "page {}: implausible {} region ({:.0}x{:.0}px, {:.0}% of page); treating as text",
+        ctx.page_index + 1,
+        ctx.sorted[ri].label,
+        w_px,
+        h_px,
+        100.0 * (w_px * h_px) / page_px
+    );
+    let text = region_lines_to_text(ctx.page_chars, &ctx.region_lines[ri]);
+    if text.trim().is_empty() {
+        Vec::new()
+    } else {
+        vec![text]
+    }
+}
+
+/// Whole-region path: TexTeller on the padded region crop, or the region's
+/// text layer when it has one. `None` when neither exists.
+fn whole_region_blocks(
+    ctx: &RegionCtx<'_>,
+    engine: &mut OnnxEngine,
+    ri: usize,
+    bbox: Rect,
+    block_no: usize,
+    ocr_spans: &mut usize,
+) -> Result<Option<Vec<String>>> {
     // Born-digital shortcut: if the text layer has content here but the
     // heuristic found no math boxes, the region provably contains no
     // equation - do not spend a multi-second decode on prose. TexTeller
     // only when the text layer is empty (scans, image-only equations),
     // and even then the decode is budgeted by crop area.
-    let text = region_lines_to_text(ctx.page_chars, lines);
-    if text.trim().is_empty() {
-        if let Some(crop) = crop_image(ctx.img, bbox, ctx.dpi, ctx.config.text.formula_pad_pts) {
-            if crop.width() >= 4 && crop.height() >= 4 {
-                let p = ctx.work_dir.join(format!("_reg_f_{}.png", block_no));
-                if crop.save(&p).is_ok() {
-                    let budget = ((bbox.width * bbox.height) / 40.0).clamp(64.0, 512.0) as usize;
-                    if let Some(latex) = engine.recognize_formula_capped(&p, budget)? {
-                        if let Some(latex) = sanitize_ocr_latex(ctx.config, &latex) {
-                            out.push(format!("$$\n{}\n$$", latex));
-                            *ocr_spans += 1;
-                            return Ok(out);
-                        }
-                    }
-                }
-            }
-        }
-    } else {
-        out.push(text);
+    let text = region_lines_to_text(ctx.page_chars, &ctx.region_lines[ri]);
+    if !text.trim().is_empty() {
+        return Ok(Some(vec![text]));
     }
-    Ok(out)
+    let Some((p, budget)) = save_region_crop(ctx, bbox, block_no) else {
+        return Ok(None);
+    };
+    let Some(latex) = engine.recognize_formula_capped(&p, budget)? else {
+        return Ok(None);
+    };
+    let Some(latex) = sanitize_ocr_latex(ctx.config, &latex) else {
+        return Ok(None);
+    };
+    *ocr_spans += 1;
+    Ok(Some(vec![format!("$$\n{}\n$$", latex)]))
+}
+
+/// Padded whole-region crop, saved under the page work dir, with the decode
+/// budget its area allows.
+fn save_region_crop(ctx: &RegionCtx<'_>, bbox: Rect, block_no: usize) -> Option<(PathBuf, usize)> {
+    let crop = crop_image(ctx.img, bbox, ctx.dpi, ctx.config.text.formula_pad_pts)?;
+    if crop.width() < 4 || crop.height() < 4 {
+        return None;
+    }
+    let p = ctx.work_dir.join(format!("_reg_f_{}.png", block_no));
+    if crop.save(&p).is_err() {
+        return None;
+    }
+    Some((p, crop_decode_budget(bbox)))
 }
 
 /// Seam repair: glyphs covered by NO emitting region (seams between
@@ -5660,5 +5798,90 @@ Second paragraph text."
         let mut pdf = FakePdf::new(vec![page]);
         let md = visual_order_page_markdown(&mut pdf, 0).unwrap();
         assert_eq!(md, "LEFT\nRIGHT");
+    }
+
+    // ==================================================================
+    // Formula regions: refinement against text-layer math boxes
+    // ==================================================================
+
+    #[test]
+    fn math_boxes_refine_to_the_region_and_are_consumed() {
+        // Points. The region box grows by MATH_BOX_MARGIN_PTS on each side
+        // and a box qualifies on its center; claimed boxes leave the page
+        // list so overlapping regions cannot re-emit them.
+        let mut boxes = vec![
+            Rect::new(100.0, 200.0, 60.0, 20.0),
+            Rect::new(500.0, 600.0, 60.0, 20.0),
+        ];
+        let region = Rect::new(100.0, 195.0, 120.0, 40.0);
+        let refined = refined_math_boxes(&mut boxes, region);
+        assert_eq!(refined.len(), 1);
+        assert_eq!((refined[0].x, refined[0].y), (100.0, 200.0));
+        assert_eq!(boxes.len(), 1);
+        assert_eq!((boxes[0].x, boxes[0].y), (500.0, 600.0));
+        // Consumed: the same region can no longer claim that box.
+        assert!(refined_math_boxes(&mut boxes, region).is_empty());
+        assert_eq!(boxes.len(), 1);
+    }
+
+    #[test]
+    fn math_box_belongs_uses_the_center_and_the_margin() {
+        let bbox = Rect::new(100.0, 200.0, 100.0, 40.0);
+        // Grown box: x in [94, 206], y in [194, 246].
+        let corner = Rect::new(206.0, 246.0, 0.0, 0.0);
+        let past_right = Rect::new(206.5, 210.0, 0.0, 0.0);
+        let above_top = Rect::new(150.0, 193.0, 0.0, 0.0);
+        assert!(math_box_belongs(&corner, bbox, MATH_BOX_MARGIN_PTS));
+        assert!(!math_box_belongs(&past_right, bbox, MATH_BOX_MARGIN_PTS));
+        assert!(!math_box_belongs(&above_top, bbox, MATH_BOX_MARGIN_PTS));
+        // The center decides, not the origin: a wide box starting left of
+        // the region still belongs when its center lands inside.
+        let wide = Rect::new(60.0, 210.0, 80.0, 10.0);
+        assert!(math_box_belongs(&wide, bbox, MATH_BOX_MARGIN_PTS));
+    }
+
+    #[test]
+    fn formula_region_plausible_gates_by_height_and_area() {
+        // 1000 x 1400 render pixels: a quarter of the height is 350 px and
+        // 15% of the page area is 210_000 px^2.
+        let (page_h_px, page_px) = (1400.0, 1_400_000.0);
+        // Both budgets met exactly at the boundary.
+        assert!(formula_region_plausible(600.0, 350.0, page_px, page_h_px));
+        // One pixel taller than a quarter page.
+        assert!(!formula_region_plausible(600.0, 351.0, page_px, page_h_px));
+        // Short enough but over the area budget (601 * 350 > 210_000).
+        assert!(!formula_region_plausible(601.0, 350.0, page_px, page_h_px));
+        // Area fits (100 * 360) yet the box spans more than a quarter page.
+        assert!(!formula_region_plausible(100.0, 360.0, page_px, page_h_px));
+    }
+
+    #[test]
+    fn display_math_member_gates_labels_blobs_and_inline_fragments() {
+        let line_height = 20.0;
+        let inline_max = 200.0;
+        // Display strip: wider than the inline threshold, under three lines.
+        let strip = Rect::new(10.0, 10.0, 250.0, 24.0);
+        // Label "(4)": too narrow, whatever its height.
+        let label = Rect::new(20.0, 10.0, 30.0, 40.0);
+        // Merged blob: display wide but taller than three lines.
+        let blob = Rect::new(30.0, 10.0, 250.0, 61.0);
+        // Inline fragment: narrow and no taller than 1.6 lines.
+        let inline = Rect::new(40.0, 10.0, 150.0, 30.0);
+        assert!(display_math_member(&strip, line_height, inline_max));
+        assert!(!display_math_member(&label, line_height, inline_max));
+        assert!(!display_math_member(&blob, line_height, inline_max));
+        assert!(!display_math_member(&inline, line_height, inline_max));
+        let gated = gated_math_members(&[strip, label, blob, inline], line_height, inline_max);
+        assert_eq!(gated.len(), 1);
+        assert_eq!((gated[0].x, gated[0].height), (strip.x, strip.height));
+    }
+
+    #[test]
+    fn crop_decode_budget_scales_with_area_and_clamps() {
+        assert_eq!(crop_decode_budget(Rect::new(0.0, 0.0, 0.0, 0.0)), 64);
+        assert_eq!(crop_decode_budget(Rect::new(0.0, 0.0, 200.0, 100.0)), 500);
+        // 153 x 30 pt fragment: 4590 px^2 / 40 = 114.75 -> 114.
+        assert_eq!(crop_decode_budget(Rect::new(0.0, 0.0, 153.0, 30.0)), 114);
+        assert_eq!(crop_decode_budget(Rect::new(0.0, 0.0, 400.0, 400.0)), 512);
     }
 }
