@@ -109,6 +109,13 @@ conv = bobine.HybridConverter(
 md = conv.convert_pdf("paper.pdf", work_dir="/tmp/out")
 latex = conv.recognize_formula("crop.png")          # r"\frac{1}{2}"
 
+# Markdown and the run's report in one call (0.11): "markdown" beside every
+# key last_report() returns — status, page counters, issues, stage timings.
+out = conv.convert_document("paper.pdf", work_dir="/tmp/out")
+if out["status"] != "success":
+    log(out["status"], out["issues"])
+md = out["markdown"]
+
 # Many documents on one converter (0.9): the ONNX sessions stay warm.
 for pdf in ["a.pdf", "b.pdf", "c.pdf"]:
     doc = conv.ingest_document(pdf, "/tmp/out/" + pdf[:-4])   # .md_path, .page_count
@@ -175,11 +182,16 @@ let mut conv = HybridConverter::new(config, std::path::Path::new("~/.cache/bobin
 let hooks = ProgressHooks::default().with_on_phase(|phase, event| {
     eprintln!("{} {}", phase.as_str(), event.as_str());
 });
-let md = conv.convert_pdf_with(
+
+// Markdown and the run's report in one call (0.11). `out.report` is the same
+// value `conv.last_report()` gives afterwards.
+let out = conv.convert_document(
     std::path::Path::new("paper.pdf"),
     std::path::Path::new("/tmp/out"),
     &hooks,
 )?;
+println!("{} pages, {:?}", out.report.pages_done, out.report.status);
+let md = out.markdown;
 ```
 
 ### Device and precision
@@ -338,8 +350,11 @@ conversion's source counts and warnings are available from
 run went (`success`, `partial_success` or `cancelled`, pages per routing path,
 a per-page issue for every ONNX fallback, image-extraction failure or
 unreadable tagged math, and per-stage timings for the page stages that ran),
-and `gate_stats()` gives the render-gate counters.
-All three describe the most recent run only. KaTeX validation is enabled in the
+and `gate_stats()` gives the render-gate counters. Rust callers who want both
+halves at once use `convert_document(...)` (`ConvertedOutput { markdown,
+report }`; Python `convert_document` returns the same pair as one dict);
+`last_report()` stays the way to ask again afterwards.
+All of them describe the most recent run only. KaTeX validation is enabled in the
 published Python wheels; it is opt-in for Rust builds with `math-validate`.
 Rust callers can opt into `math-export` and use `render_math_markup` to render
 HTML, MathML, or both. The default Rust build includes neither feature.

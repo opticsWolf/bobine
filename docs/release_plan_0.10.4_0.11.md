@@ -217,12 +217,19 @@ byte-identical.
 
 - `HybridConverter::convert_document(path, work_dir, hooks)
   -> Result<ConvertedOutput>` where `ConvertedOutput { markdown, report }`.
-  Old `convert*` methods become thin wrappers.
+  `convert_to_markdown_with` becomes a thin wrapper around it;
+  `convert` / `convert_bytes` / `convert_text` / `convert_pdf*` keep their
+  current guards (size check only) and gain a doc line pointing at
+  `convert_document`.
 - `RuntimeOpts::document_timeout_secs: Option<f64>` (possible now that the
   struct is `#[non_exhaustive]`); timeout ends the loop like cancellation and
   reports `PartialSuccess`.
 - Python `bobine.convert_document(...) -> dict` with `markdown`, `status`,
-  `issues`, `timings`.
+  `issues`, the page counters and the stage timings.
+  **Key name decided (rung 4a): `stage_timings`, not `timings`** — the dict
+  is documented as "every key of `last_report()`", so one name for one
+  thing; `timings` would have been a second name for the same list and would
+  have to be kept in step by hand.
 
 ### Rung 5: IR skeleton
 

@@ -7,12 +7,41 @@ migration") is the one-time breaking cleanup: the flattened config (JSON/TOML)
 form still parses exactly as before. Rung 2 ("Added" / "Behaviour changes") is
 additive — no existing public item changed shape or meaning. Rung 3 splits the
 two page functions into named stages and reports their wall-clock time: new
-types and one new report field, no output change. Goldens stay
+types and one new report field, no output change. Rung 4 adds the
+result-returning entry point (markdown and report from one call) without
+routing anything differently. Goldens stay
 byte-identical; the behaviour changes are in *which* files route to which
 parser, and each one is listed.
 
 ### Added
 
+- **`HybridConverter::convert_document(path, work_dir, hooks)` →
+  `ConvertedOutput` (rung 4).** One call returns both halves of a conversion:
+  `ConvertedOutput { markdown, report }` (`#[non_exhaustive]`, `Clone`,
+  `Serialize`), where `markdown` is what `convert_to_markdown_with` produces
+  for the same source and `report` is the same `ConversionReport`
+  `last_report()` returns afterwards. It is the canonical entry point — the
+  pipeline guards (open converter, existing source inside the size limit,
+  `work_dir` created), one `InputFormat::detect`, one dispatch —
+  and `convert_to_markdown_with` is now a thin wrapper that maps the
+  markdown out, so its behaviour and errors are unchanged. `convert`,
+  `convert_bytes`, `convert_text`, `convert_pdf` and `convert_pdf_with`
+  keep exactly the guards they had (the size check only, no `ensure_open`,
+  no `create_dir_all`); their docs now point at `convert_document` as the
+  preferred call. Python: `HybridConverter.convert_document(path, work_dir,
+  should_continue=None, on_page=None, on_phase=None) -> dict` and the
+  one-shot `bobine.convert_document(path, work_dir, config=None,
+  cache_dir=None, ...) -> dict`, whose dict is `{"markdown": str}` plus every
+  key of `last_report()` — `status`, `pages_total`, `pages_done`,
+  `pages_fast`, `pages_surgical`, `pages_full_structure`, `issues`,
+  `stage_timings`. Both are documented in the stub, and the report dict is
+  built by one shared helper so those keys cannot drift.
+- **Tests:** `tests/test_convert_document.rs` (text and JATS files agree with
+  `convert_to_markdown_with` and with `last_report()`; a missing path and a
+  closed converter error; a cancelled fast-path PDF returns its first page
+  with `status == "cancelled"`) and `python/tests/test_convert_document.py`
+  (method and module function, keys, markdown equal to `convert()` /
+  `convert_to_markdown`, cancellation).
 - **`InputFormat` and format detection (rung 2).** `bobine::InputFormat`
   (`Pdf`, `Docx`, `Xlsx`, `Pptx`, `Doc`, `Xls`, `Ppt`, `Jats`, `Text`) with
   `as_str()`, `is_office()`, `is_spreadsheet()` and the two entry points

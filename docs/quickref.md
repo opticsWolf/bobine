@@ -60,18 +60,46 @@ latex = conv.recognize_formula("crop.png")     # r"\frac{1}{2}"
 md = conv.convert("notes.md", work_dir="/tmp/out")
 # binary files under text-ish extensions fail fast (UnsupportedFormat,
 # content-sniffed) instead of returning decode garbage
+
+# markdown and the run's report in one call (0.11): "markdown" beside every
+# key last_report() returns
+out = conv.convert_document("paper.pdf", work_dir="/tmp/out")
+md, status, issues = out["markdown"], out["status"], out["issues"]
+
+# one-shot, same pair
+out = bobine.convert_document("paper.pdf", "/tmp/out",
+                              cache_dir="~/.cache/bobine")
+```
+
+Rust, same call:
+
+```rust
+use bobine::{ConverterConfig, HybridConverter, ProgressHooks};
+
+let mut conv = HybridConverter::new(ConverterConfig::default(),
+                                   std::path::Path::new("/tmp/cache"));
+let out = conv.convert_document(
+    std::path::Path::new("paper.pdf"),
+    std::path::Path::new("/tmp/out"),
+    &ProgressHooks::default(),
+)?;
+// out.markdown is what convert_to_markdown_with returns; out.report is the
+// value last_report() gives after the call.
+println!("{:?} {} pages", out.report.status, out.report.pages_done);
 ```
 
 ## Public API (`import bobine`)
 
 | Symbol | Purpose |
 |---|---|
-| `HybridConverter(config, cache_dir)` | Direct converter: `convert()`, `convert_pdf()`, `recognize_formula()`, `ingest_document()`, `describe()`, `close()` |
+| `HybridConverter(config, cache_dir)` | Direct converter: `convert()`, `convert_pdf()`, `convert_document()`, `recognize_formula()`, `ingest_document()`, `describe()`, `close()` |
+| `HybridConverter.convert_document(path, work_dir, ...)` | Markdown **and** the run's report in one call: `{"markdown"} + last_report()`'s keys (`status`, `pages_*`, `issues`, `stage_timings`). The preferred convert call (0.11) |
 | `HybridConverter.ingest_document(path, out, on_page=, should_continue=, on_phase=)` | Full pipeline on a converter you hold: sessions stay warm across files (0.9) |
 | `HybridConverter.close()` / `with` | Release the ONNX sessions; a closed converter refuses work until you build a new one |
 | `HybridConverter.convert_office(path)` | Office → markdown (associated fn, no staging; `convert()` stages) |
 | `HybridConverter.math_source_report()` | Source counts and warnings from the latest PDF conversion |
 | `convert_to_markdown(path, config, work_dir, cache_dir)` | Raw markdown string, one-shot |
+| `convert_document(path, work_dir, config?, cache_dir?, ...)` | One-shot markdown + report dict — the same keys `HybridConverter.convert_document()` returns (0.11) |
 | `convert_excel(path)` | Workbook → `ExcelDocument`: `.markdown`, `.sheet_names`, `.csv_by_sheet`, `.json` |
 | `convert_jats(path, work_dir, config?)` | JATS `.xml`/`.jats` → `JatsDocument` (no models, no ORT; see below) |
 | `HybridConverter.convert_jats(path, work_dir)` | Same, as a converter method |
