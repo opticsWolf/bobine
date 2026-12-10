@@ -207,6 +207,28 @@ bobine.DEVICES     # ('auto', 'cpu', 'cuda')
 bobine.PRECISIONS  # ('auto', 'fp32', 'fp16', 'int8')
 ```
 
+`document_timeout_secs` caps one PDF run (Python keyword, Rust
+`RuntimeOpts::with_document_timeout_secs`; `None` = no limit):
+
+```python
+cfg = bobine.ConverterConfig(document_timeout_secs=120.0)
+cfg.document_timeout_secs  # 120.0
+```
+
+```rust
+let config = ConverterConfig::default().with_runtime(
+    RuntimeOpts::default().with_document_timeout_secs(Some(120.0)),
+);
+```
+
+A run that passes the budget stops at the next page boundary — exactly as a
+`should_continue` cancellation does — and reports `partial_success` with one
+`"timeout"` issue; a caller's cancellation on the same page still wins and
+still reports `cancelled`. The check happens only between pages, so one slow
+page can overrun the budget, and office/JATS/text input (one-step converts) is
+never interrupted. `0`, negative values, `nan` and `inf` are refused with
+`ValueError`.
+
 | `device` | layout / OCR | table / POTATR | TexTeller |
 |---|---|---|---|
 | `auto` (default) | CUDA when the library registers it | CPU-pinned (measured 2-9x slower on CUDA) | base `ort_providers` |
@@ -280,6 +302,7 @@ import json; data = json.loads(doc.json)  # typed values, formulas kept
 | `potatr_min_text_fill` | `0.2` | Min fraction of claimed cells carrying text (textless claims fall back to region arms) |
 | `device` | `"auto"` | Where every pass runs: `auto` (each slot's measured policy), `cpu`, or `cuda`. `cuda` overrides the table slots' measured CPU pin |
 | `precision` | `"auto"` | Weight precision: `auto`, `fp32`, `fp16`, `int8`. Maps onto `model_precision`/`model_quantization` and **is authoritative when set**; `q8` is refused by name (no such artifact) |
+| `document_timeout_secs` | `None` | Wall-clock budget for one PDF run in seconds (`None` = no limit; Rust `RuntimeOpts::with_document_timeout_secs`). Stops at the next page boundary like a `should_continue` cancellation and reports `partial_success` with a `timeout` issue; between pages only, and non-PDF input is never interrupted. `0`, negatives, `nan`, `inf` are refused |
 | `model_precision` | `Fp32` | Legacy name for the formula weights; selects `*_fp16.onnx` when `Fp16`. Use `precision` instead |
 | `model_quantization` | `Fp32` | Legacy name for the formula weights: `Fp32` (default) = reference output on CPU and CUDA; `Int8` = ~4x smaller RAM and ~1.9x faster on CPU, with occasional decode drift. Do not pair `Int8` with CUDA. Use `precision` instead |
 | `render_dpi` | `300` | Renders for scanned-page OCR / layout |

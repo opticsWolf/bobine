@@ -1630,12 +1630,14 @@ impl HybridConverter {
 
     /// Convert one document to markdown on this converter.
     ///
-    /// [`Self::convert_document`] for a caller that only wants the markdown.
     /// The body of the pipeline's free function, on an object the caller
     /// holds: dispatch by [`InputFormat::detect`] (PDF → the ONNX slots,
     /// Office → office_oxide, JATS → its parser, text → read as UTF-8) and
     /// reuse every session this converter already has open. That is what
     /// makes a second file cheap instead of a model reload.
+    ///
+    /// A thin wrapper over [`Self::convert_document`] that keeps only the
+    /// markdown; call that one to get the run's report as well.
     pub fn convert_to_markdown_with(
         &mut self,
         path: &std::path::Path,
@@ -1957,6 +1959,7 @@ impl HybridConverter {
         work_dir: &Path,
         hooks: &ProgressHooks<'_>,
     ) -> Result<String> {
+        let started = std::time::Instant::now();
         self.math_source_report = MathSourceReport::default();
         // Every report here is documented "for the last conversion run": a
         // warm converter must not carry the previous document's counters.
@@ -1995,14 +1998,7 @@ impl HybridConverter {
 
         emit_phase(hooks, Phase::Pages, PhaseEvent::Started);
         for i in 0..n_pages {
-            if !(hooks.should_continue)() {
-                info!("conversion cancelled at page {} of {}", i + 1, n_pages);
-                self.last_report.status = RunStatus::Cancelled;
-                self.last_report.issues.push(PageIssue::new(
-                    i,
-                    IssueKind::Cancelled,
-                    format!("cancelled at page {} of {}", i + 1, n_pages),
-                ));
+            if self.stop_before_page(hooks, started, i, n_pages) {
                 break;
             }
             (hooks.on_page)(i, n_pages);
@@ -2079,11 +2075,75 @@ impl HybridConverter {
         Ok(md)
     }
 
+    /// Should the run stop before converting page `index`?
+    ///
+    /// Two stops, tried in this order: the caller's cancellation hook (which
+    /// wins when both apply, so a cancelled page keeps reporting
+    /// `Cancelled`), then the configured document timeout. Each records its
+    /// own issue and status. Kept out of the page loop so that loop's
+    /// complexity does not grow with the timeout.
+    fn stop_before_page(
+        &mut self,
+        hooks: &ProgressHooks<'_>,
+        started: std::time::Instant,
+        index: usize,
+        n_pages: usize,
+    ) -> bool {
+        if !(hooks.should_continue)() {
+            info!("conversion cancelled at page {} of {}", index + 1, n_pages);
+            self.last_report.status = RunStatus::Cancelled;
+            self.last_report.issues.push(PageIssue::new(
+                index,
+                IssueKind::Cancelled,
+                format!("cancelled at page {} of {}", index + 1, n_pages),
+            ));
+            return true;
+        }
+        self.deadline_passed(started, index, n_pages)
+    }
+
+    /// Has the configured document timeout passed by the time page `index`
+    /// is about to be converted?
+    ///
+    /// Records the stop on `true`: a `Timeout` issue on the page that was not
+    /// started and `PartialSuccess`, the way a degraded page does. The check
+    /// happens between pages only, so a single slow page can overrun the
+    /// budget; and with no timeout configured it costs an `Option` test.
+    fn deadline_passed(
+        &mut self,
+        started: std::time::Instant,
+        index: usize,
+        n_pages: usize,
+    ) -> bool {
+        let Some(limit) = self.config.runtime.document_timeout_secs else {
+            return false;
+        };
+        let elapsed = started.elapsed().as_secs_f64();
+        if elapsed <= limit {
+            return false;
+        }
+        info!(
+            "document timeout of {limit}s reached at page {} of {} (elapsed {elapsed:.3}s)",
+            index + 1,
+            n_pages
+        );
+        self.last_report.status = RunStatus::PartialSuccess;
+        self.last_report.issues.push(PageIssue::new(
+            index,
+            IssueKind::Timeout,
+            format!(
+                "document timeout of {limit}s reached at page {} of {n_pages}",
+                index + 1
+            ),
+        ));
+        true
+    }
+
     /// Settle the per-run report once every page is done.
     ///
-    /// A cancelled run keeps `Cancelled`; otherwise any degraded page makes
-    /// the run `PartialSuccess`. Every finished page must have been counted
-    /// on exactly one path.
+    /// A cancelled run keeps `Cancelled`; otherwise any degraded page (or a
+    /// document timeout) makes the run `PartialSuccess`. Every finished page
+    /// must have been counted on exactly one path.
     fn finish_report(&mut self) {
         debug_assert_eq!(
             self.last_report.pages_fast
@@ -2099,6 +2159,7 @@ impl HybridConverter {
                     IssueKind::ModelFallback
                         | IssueKind::ImageExtraction
                         | IssueKind::StructuredMathUnreadable
+                        | IssueKind::Timeout
                 )
             });
             self.last_report.status = if degraded {
@@ -5134,6 +5195,115 @@ mod tests {
             "{}",
             report.issues[0].message
         );
+    }
+
+    /// `never_config` plus a document timeout (`None` = no limit).
+    fn timeout_config(secs: Option<f64>) -> ConverterConfig {
+        never_config()
+            .with_runtime(crate::config::RuntimeOpts::default().with_document_timeout_secs(secs))
+    }
+
+    #[test]
+    fn report_marks_a_timed_out_run() {
+        // A budget this small has always passed by the time page one is
+        // reached; the per-page delay keeps the gap real instead of racing
+        // the clock.
+        let mut conv = HybridConverter::new(timeout_config(Some(1e-9)), &temp_dir("timeout_cache"));
+        let mut pdf = FakePdf::new(vec![
+            page_words("first page words"),
+            page_words("second page words"),
+            page_words("third page words"),
+        ])
+        .with_page_delay(std::time::Duration::from_millis(2));
+        let md = conv
+            .convert_pdf_source(&mut pdf, &temp_dir("timeout"), &ProgressHooks::default())
+            .unwrap();
+
+        let report = conv.last_report();
+        assert_eq!(report.status, RunStatus::PartialSuccess, "not cancelled");
+        assert_eq!(report.pages_total, 3);
+        assert!(report.pages_done < 3, "the run stopped early: {report:?}");
+        assert!(
+            !md.contains("third page words"),
+            "no page after the stop: {md}"
+        );
+        assert_eq!(report.issues.len(), 1, "{:?}", report.issues);
+        assert_eq!(report.issues[0].kind, IssueKind::Timeout);
+        assert_eq!(report.issues[0].page, report.pages_done);
+        assert!(
+            report.issues[0].message.contains("document timeout of"),
+            "{}",
+            report.issues[0].message
+        );
+        assert!(
+            report.issues[0]
+                .message
+                .contains(&format!("page {} of 3", report.pages_done + 1)),
+            "{}",
+            report.issues[0].message
+        );
+    }
+
+    #[test]
+    fn deadline_passes_only_after_the_budget() {
+        // The between-pages check in isolation, so the boundary does not
+        // depend on how fast the fake pages are.
+        let mut conv =
+            HybridConverter::new(timeout_config(Some(0.05)), &temp_dir("deadline_cache"));
+        let recent = std::time::Instant::now();
+        assert!(!conv.deadline_passed(recent, 0, 2));
+        assert_eq!(conv.last_report().status, RunStatus::Success);
+        assert!(conv.last_report().issues.is_empty());
+
+        let stale = std::time::Instant::now() - std::time::Duration::from_millis(60);
+        assert!(conv.deadline_passed(stale, 1, 2));
+        assert_eq!(conv.last_report().status, RunStatus::PartialSuccess);
+        assert_eq!(conv.last_report().issues.len(), 1);
+        assert_eq!(conv.last_report().issues[0].kind, IssueKind::Timeout);
+        assert_eq!(conv.last_report().issues[0].page, 1);
+    }
+
+    #[test]
+    fn no_document_timeout_converts_every_page() {
+        let mut conv = HybridConverter::new(timeout_config(None), &temp_dir("no_timeout_cache"));
+        let mut pdf = FakePdf::new(vec![
+            page_words("first page words"),
+            page_words("second page words"),
+            page_words("third page words"),
+        ])
+        .with_page_delay(std::time::Duration::from_millis(2));
+        let md = conv
+            .convert_pdf_source(&mut pdf, &temp_dir("no_timeout"), &ProgressHooks::default())
+            .unwrap();
+
+        let report = conv.last_report();
+        assert_eq!(report.status, RunStatus::Success);
+        assert_eq!(report.pages_done, 3);
+        assert!(report.issues.is_empty(), "{:?}", report.issues);
+        assert!(md.contains("third page words"), "{md}");
+    }
+
+    #[test]
+    fn a_cancel_hook_still_wins_over_a_document_timeout() {
+        // Both apply on page 0: the caller's hook runs first, so the run is
+        // `Cancelled`, never `PartialSuccess` with a timeout issue.
+        let mut conv = HybridConverter::new(
+            timeout_config(Some(1e-9)),
+            &temp_dir("timeout_cancel_cache"),
+        );
+        let mut pdf = FakePdf::new(vec![
+            page_words("first page words"),
+            page_words("second page words"),
+        ]);
+        let hooks = ProgressHooks::default().with_should_continue(|| false);
+        conv.convert_pdf_source(&mut pdf, &temp_dir("timeout_cancel"), &hooks)
+            .unwrap();
+
+        let report = conv.last_report();
+        assert_eq!(report.status, RunStatus::Cancelled);
+        assert_eq!(report.issues.len(), 1, "{:?}", report.issues);
+        assert_eq!(report.issues[0].kind, IssueKind::Cancelled);
+        assert_eq!(report.issues[0].page, 0);
     }
 
     #[test]

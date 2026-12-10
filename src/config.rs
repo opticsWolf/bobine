@@ -338,11 +338,25 @@ pub struct RuntimeOpts {
     /// Weight precision (`auto` / `fp32` / `fp16` / `int8`).
     #[serde(default)]
     pub precision: Precision,
+    /// Wall-clock budget for one PDF run, in seconds (`None` = no limit).
+    ///
+    /// Once it has passed, the run stops at the next page boundary — the way
+    /// a `should_continue` hook stops it — and reports
+    /// [`RunStatus::PartialSuccess`](crate::report::RunStatus::PartialSuccess)
+    /// with an [`IssueKind::Timeout`](crate::report::IssueKind::Timeout)
+    /// issue. It is checked only between pages, so one slow page (a model
+    /// decode, an OCR pass) can overrun the budget before the next check;
+    /// the run never interrupts a page in flight. Non-PDF formats (office
+    /// documents, JATS, text, bytes) convert in a single step and are not
+    /// interrupted at all.
+    #[serde(default)]
+    pub document_timeout_secs: Option<f64>,
 }
 
 config_setters!(RuntimeOpts {
     with_device => device: Device,
     with_precision => precision: Precision,
+    with_document_timeout_secs => document_timeout_secs: Option<f64>,
 });
 
 impl Default for RuntimeOpts {
@@ -350,7 +364,22 @@ impl Default for RuntimeOpts {
         Self {
             device: Device::Auto,
             precision: Precision::Auto,
+            document_timeout_secs: None,
         }
+    }
+}
+
+/// Reject a document timeout that can never elapse (`0`, negative, NaN, ±inf).
+///
+/// Kept out of [`ConverterConfig::validate`] so that function stays simple;
+/// `None` (no limit) always passes.
+fn validate_document_timeout_secs(secs: Option<f64>) -> Result<(), String> {
+    match secs {
+        Some(secs) if !secs.is_finite() || secs <= 0.0 => Err(format!(
+            "document_timeout_secs must be a positive, finite number of seconds \
+             or None (no limit), got {secs}"
+        )),
+        _ => Ok(()),
     }
 }
 
@@ -990,6 +1019,7 @@ impl ConverterConfig {
     /// so this is not needed for correctness — it exists so a caller who
     /// set both gets told rather than silently losing one.
     pub fn validate(&self) -> Result<(), String> {
+        validate_document_timeout_secs(self.runtime.document_timeout_secs)?;
         if self.runtime.precision == Precision::Auto {
             return Ok(());
         }
@@ -1182,6 +1212,41 @@ mod tests {
     }
 
     #[test]
+    fn document_timeout_defaults_off_and_validates() {
+        let mut c = ConverterConfig::default();
+        assert_eq!(c.runtime.document_timeout_secs, None, "no limit by default");
+        assert!(c.validate().is_ok());
+
+        c.runtime.document_timeout_secs = Some(2.5);
+        assert!(c.validate().is_ok());
+
+        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            c.runtime.document_timeout_secs = Some(bad);
+            let err = c.validate().unwrap_err();
+            assert!(
+                err.contains("document_timeout_secs") && err.contains("positive"),
+                "{bad} must be refused with a clear message: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn document_timeout_serde_round_trips_and_missing_means_none() {
+        let mut c = ConverterConfig::default();
+        c.runtime.document_timeout_secs = Some(1.5);
+        let json = serde_json::to_value(&c).unwrap();
+        assert_eq!(json["document_timeout_secs"], 1.5);
+        let back: ConverterConfig = serde_json::from_value(json).unwrap();
+        assert_eq!(back.runtime.document_timeout_secs, Some(1.5));
+
+        // A config file written before the field existed keeps parsing.
+        let mut old = serde_json::to_value(ConverterConfig::default()).unwrap();
+        old.as_object_mut().unwrap().remove("document_timeout_secs");
+        let parsed: ConverterConfig = serde_json::from_value(old).unwrap();
+        assert_eq!(parsed.runtime.document_timeout_secs, None);
+    }
+
+    #[test]
     fn device_cpu_pins_every_pass() {
         let mut c = ConverterConfig::default();
         c.runtime.device = Device::Cpu;
@@ -1314,7 +1379,8 @@ mod tests {
             .with_runtime(
                 RuntimeOpts::default()
                     .with_device(Device::Cpu)
-                    .with_precision(Precision::Fp32),
+                    .with_precision(Precision::Fp32)
+                    .with_document_timeout_secs(Some(30.0)),
             )
             .with_models(
                 ModelOpts::default()
@@ -1366,6 +1432,7 @@ mod tests {
         assert_eq!(c.text.scanned_text_threshold, 20);
         assert!(c.math.emit_provenance_comments);
         assert_eq!(c.runtime.device, Device::Cpu);
+        assert_eq!(c.runtime.document_timeout_secs, Some(30.0));
     }
 
     /// The builders are the migration path, not a second set of defaults:

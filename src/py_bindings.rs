@@ -179,6 +179,7 @@ impl PyConverterConfig {
         validate_math = false,
         emit_provenance_comments = false,
         max_formula_attachment_bytes = 1048576usize,
+        document_timeout_secs = None,
     ))]
     fn new(
         extract_images: bool,
@@ -235,6 +236,7 @@ impl PyConverterConfig {
         validate_math: bool,
         emit_provenance_comments: bool,
         max_formula_attachment_bytes: usize,
+        document_timeout_secs: Option<f64>,
     ) -> PyResult<Self> {
         // Execution-provider selection is resolved at runtime against the
         // loaded ONNX Runtime library (ORT_DYLIB_PATH). Requesting an
@@ -259,7 +261,11 @@ impl PyConverterConfig {
                 use_onnx,
                 routing_mode: routing_mode.into(),
             },
-            runtime: crate::config::RuntimeOpts { device, precision },
+            runtime: crate::config::RuntimeOpts {
+                device,
+                precision,
+                document_timeout_secs,
+            },
             models: ModelOpts {
                 formula_backend: FormulaBackend::TexTeller,
                 model_precision: match model_precision {
@@ -368,6 +374,18 @@ impl PyConverterConfig {
     #[getter]
     fn precision(&self) -> &'static str {
         self.inner.runtime.precision.as_str()
+    }
+    /// Wall-clock budget for one PDF run, in seconds (`None` = no limit).
+    ///
+    /// A run that passes it stops at the next page boundary and reports
+    /// `"partial_success"` with one `"timeout"` issue, like a cancelled run
+    /// stops — but a caller's `should_continue` cancellation still wins and
+    /// still reports `"cancelled"`. Checked between pages only, so one slow
+    /// page can overrun it; non-PDF formats convert in one step and are not
+    /// interrupted.
+    #[getter]
+    fn document_timeout_secs(&self) -> Option<f64> {
+        self.inner.runtime.document_timeout_secs
     }
     /// The TexTeller precision the vocabulary resolves to (legacy name,
     /// kept so existing callers keep working).
@@ -578,7 +596,7 @@ impl PyHybridConverter {
     /// `status` is `"success"`, `"partial_success"` or `"cancelled"`; `pages_*`
     /// are ints; `issues` is a list of `{"page", "kind", "message"}` where
     /// `kind` is `"model_fallback"`, `"structured_math_unreadable"`,
-    /// `"image_extraction"` or `"cancelled"`; `stage_timings` is a list of
+    /// `"image_extraction"`, `"cancelled"` or `"timeout"`; `stage_timings` is a list of
     /// `{"stage", "seconds", "calls"}`, one entry per page stage that ran,
     /// summed over the run and in the order the stages first ran (empty when
     /// no stage ran: the fast path, text, an attached JATS document). A
@@ -596,8 +614,9 @@ impl PyHybridConverter {
     /// `last_report()` returns (`status`, `pages_total`, `pages_done`,
     /// `pages_fast`, `pages_surgical`, `pages_full_structure`, `issues`,
     /// `stage_timings`), all for the same run — a caller records how the
-    /// document went without a second call. Same guards as `convert()`
-    /// (`work_dir` is created if missing) and the same progress hooks.
+    /// document went without a second call. Stricter guards than `convert()`:
+    /// a closed converter, a missing source or one over the size limit
+    /// raises, and `work_dir` is created if missing. Same progress hooks.
     /// Raises the way the other convert methods do.
     #[pyo3(signature = (path, work_dir, should_continue=None, on_page=None, on_phase=None))]
     fn convert_document<'py>(

@@ -203,6 +203,12 @@ okfgraph accept (`bobine.DEVICES` / `bobine.PRECISIONS` list them).
 GPU, including the table slots that are CPU-pinned by default.
 `conv.describe()` reports the resolved plan per pass.
 
+`document_timeout_secs` (Rust `RuntimeOpts::with_document_timeout_secs`,
+Python `ConverterConfig(document_timeout_secs=...)`) caps one PDF run: once it
+has passed, the run stops at the next page boundary and reports
+`partial_success` with a `timeout` issue. `None` is the default (no limit);
+office documents, JATS and text convert in one step and are never interrupted.
+
 ## Format detection
 
 One decision picks the parser: `bobine::InputFormat` (Python:
@@ -348,12 +354,12 @@ candidates. `/Alt` remains descriptive text, not formula input. The latest
 conversion's source counts and warnings are available from
 `HybridConverter.math_source_report()`; `last_report()` says how the latest
 run went (`success`, `partial_success` or `cancelled`, pages per routing path,
-a per-page issue for every ONNX fallback, image-extraction failure or
-unreadable tagged math, and per-stage timings for the page stages that ran),
-and `gate_stats()` gives the render-gate counters. Rust callers who want both
-halves at once use `convert_document(...)` (`ConvertedOutput { markdown,
-report }`; Python `convert_document` returns the same pair as one dict);
-`last_report()` stays the way to ask again afterwards.
+a per-page issue for every ONNX fallback, image-extraction failure,
+unreadable tagged math or document timeout, and per-stage timings for the page
+stages that ran), and `gate_stats()` gives the render-gate counters. Rust
+callers who want both halves at once use `convert_document(...)`
+(`ConvertedOutput { markdown, report }`; Python `convert_document` returns the
+same pair as one dict); `last_report()` stays the way to ask again afterwards.
 All of them describe the most recent run only. KaTeX validation is enabled in the
 published Python wheels; it is opt-in for Rust builds with `math-validate`.
 Rust callers can opt into `math-export` and use `render_math_markup` to render
