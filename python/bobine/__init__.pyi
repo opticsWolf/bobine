@@ -272,6 +272,25 @@ class HybridConverter:
         A non-PDF run reports "success" with zero pages.
         '''
         ...
+    def convert_document(
+        self,
+        path: str,
+        work_dir: str,
+        should_continue: Optional[Callable[[], bool]] = None,
+        on_page: Optional[Callable[[int, int], None]] = None,
+        on_phase: Optional[PhaseCallback] = None,
+    ) -> Dict[str, Any]:
+        '''Markdown and the run's report in one call (0.11).
+
+        The preferred call: the returned dict holds "markdown" (what
+        `convert()` gives for the same source) beside every key
+        `last_report()` returns — "status", "pages_total", "pages_done",
+        "pages_fast", "pages_surgical", "pages_full_structure", "issues",
+        "stage_timings" — all describing the run that produced it.
+        `work_dir` is created if missing; raises the way the other convert
+        methods do.
+        '''
+        ...
     def close(self) -> None: ...
     def is_closed(self) -> bool: ...
     def __enter__(self) -> "HybridConverter": ...
@@ -284,6 +303,26 @@ def convert_to_markdown(
     cache_dir: str,
     on_phase: Optional[PhaseCallback] = None,
 ) -> str: ...
+
+def convert_document(
+    path: str,
+    work_dir: str,
+    config: Optional[ConverterConfig] = None,
+    cache_dir: Optional[str] = None,
+    should_continue: Optional[Callable[[], bool]] = None,
+    on_page: Optional[Callable[[int, int], None]] = None,
+    on_phase: Optional[PhaseCallback] = None,
+) -> Dict[str, Any]:
+    '''One document -> markdown and the run's report (0.11).
+
+    The one-shot `HybridConverter.convert_document`: the dict holds
+    "markdown" beside every key `last_report()` returns ("status",
+    "pages_total", "pages_done", "pages_fast", "pages_surgical",
+    "pages_full_structure", "issues", "stage_timings") for the same run.
+    `config=None` uses the defaults, `cache_dir=None` the standard hub
+    cache. Raises the way the other convert functions do.
+    '''
+    ...
 
 class ConvertedDocument:
     @property

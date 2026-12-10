@@ -583,39 +583,50 @@ impl PyHybridConverter {
     /// summed over the run and in the order the stages first ran (empty when
     /// no stage ran: the fast path, text, an attached JATS document). A
     /// non-PDF run reports `"success"` with zero pages.
+    ///
+    /// `convert_document()` returns these keys beside `"markdown"`.
     fn last_report<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, pyo3::types::PyDict>> {
-        let report = self.inner.last_report();
-        let out = pyo3::types::PyDict::new(py);
-        out.set_item("status", report.status.as_str())?;
-        out.set_item("pages_total", report.pages_total)?;
-        out.set_item("pages_done", report.pages_done)?;
-        out.set_item("pages_fast", report.pages_fast)?;
-        out.set_item("pages_surgical", report.pages_surgical)?;
-        out.set_item("pages_full_structure", report.pages_full_structure)?;
-        let mut issues: Vec<Bound<'py, pyo3::types::PyDict>> =
-            Vec::with_capacity(report.issues.len());
-        for issue in &report.issues {
-            let d = pyo3::types::PyDict::new(py);
-            d.set_item("page", issue.page)?;
-            d.set_item("kind", issue.kind.as_str())?;
-            d.set_item("message", &issue.message)?;
-            issues.push(d);
-        }
-        out.set_item("issues", pyo3::types::PyList::new(py, issues)?)?;
-        let mut stage_timings: Vec<Bound<'py, pyo3::types::PyDict>> =
-            Vec::with_capacity(report.stage_timings.len());
-        for timing in &report.stage_timings {
-            let d = pyo3::types::PyDict::new(py);
-            d.set_item("stage", timing.stage.as_str())?;
-            d.set_item("seconds", timing.seconds)?;
-            d.set_item("calls", timing.calls)?;
-            stage_timings.push(d);
-        }
-        out.set_item(
-            "stage_timings",
-            pyo3::types::PyList::new(py, stage_timings)?,
-        )?;
-        Ok(out)
+        report_dict(py, self.inner.last_report())
+    }
+
+    /// Convert one document and return its markdown with the run's report
+    /// (0.11, rung 4).
+    ///
+    /// The preferred call: `{"markdown": str}` plus every key
+    /// `last_report()` returns (`status`, `pages_total`, `pages_done`,
+    /// `pages_fast`, `pages_surgical`, `pages_full_structure`, `issues`,
+    /// `stage_timings`), all for the same run — a caller records how the
+    /// document went without a second call. Same guards as `convert()`
+    /// (`work_dir` is created if missing) and the same progress hooks.
+    /// Raises the way the other convert methods do.
+    #[pyo3(signature = (path, work_dir, should_continue=None, on_page=None, on_phase=None))]
+    fn convert_document<'py>(
+        &mut self,
+        py: Python<'py>,
+        path: &str,
+        work_dir: &str,
+        should_continue: Option<Bound<'py, PyAny>>,
+        on_page: Option<Bound<'py, PyAny>>,
+        on_phase: Option<Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, pyo3::types::PyDict>> {
+        let cbs = PyCallbacks {
+            lint: None,
+            should_continue,
+            on_page,
+            on_phase,
+        };
+        let hooks = hooks_from(&cbs);
+        let out = self
+            .inner
+            .convert_document(
+                std::path::Path::new(path),
+                std::path::Path::new(work_dir),
+                &hooks,
+            )
+            .map_err(to_py_err)?;
+        let dict = report_dict(py, &out.report)?;
+        dict.set_item("markdown", &out.markdown)?;
+        Ok(dict)
     }
 
     #[pyo3(signature = (input, work_dir, on_phase=None))]
@@ -947,6 +958,49 @@ fn to_py_err(e: crate::error::BobineError) -> PyErr {
     pyo3::exceptions::PyRuntimeError::new_err(e.to_string())
 }
 
+/// One [`ConversionReport`](crate::report::ConversionReport) as the dict
+/// `last_report()` and `convert_document()` hand out.
+///
+/// Shared by both so the keys cannot drift: `status` (snake_case word),
+/// `pages_total`, `pages_done`, `pages_fast`, `pages_surgical`,
+/// `pages_full_structure`, `issues` (list of `{page, kind, message}`) and
+/// `stage_timings` (list of `{stage, seconds, calls}`).
+fn report_dict<'py>(
+    py: Python<'py>,
+    report: &crate::report::ConversionReport,
+) -> PyResult<Bound<'py, pyo3::types::PyDict>> {
+    let out = pyo3::types::PyDict::new(py);
+    out.set_item("status", report.status.as_str())?;
+    out.set_item("pages_total", report.pages_total)?;
+    out.set_item("pages_done", report.pages_done)?;
+    out.set_item("pages_fast", report.pages_fast)?;
+    out.set_item("pages_surgical", report.pages_surgical)?;
+    out.set_item("pages_full_structure", report.pages_full_structure)?;
+    let mut issues: Vec<Bound<'py, pyo3::types::PyDict>> = Vec::with_capacity(report.issues.len());
+    for issue in &report.issues {
+        let d = pyo3::types::PyDict::new(py);
+        d.set_item("page", issue.page)?;
+        d.set_item("kind", issue.kind.as_str())?;
+        d.set_item("message", &issue.message)?;
+        issues.push(d);
+    }
+    out.set_item("issues", pyo3::types::PyList::new(py, issues)?)?;
+    let mut stage_timings: Vec<Bound<'py, pyo3::types::PyDict>> =
+        Vec::with_capacity(report.stage_timings.len());
+    for timing in &report.stage_timings {
+        let d = pyo3::types::PyDict::new(py);
+        d.set_item("stage", timing.stage.as_str())?;
+        d.set_item("seconds", timing.seconds)?;
+        d.set_item("calls", timing.calls)?;
+        stage_timings.push(d);
+    }
+    out.set_item(
+        "stage_timings",
+        pyo3::types::PyList::new(py, stage_timings)?,
+    )?;
+    Ok(out)
+}
+
 // -- Excel export -----------------------------------------------------------
 
 use crate::excel::ExcelDocument;
@@ -1096,6 +1150,56 @@ fn ingest_document<'py>(
     )
     .map_err(to_py_err)?;
     Ok(PyConvertedDocument { inner: doc })
+}
+
+/// One document -> `{"markdown": str}` plus the run's report (0.11, rung 4).
+///
+/// The module-level `HybridConverter.convert_document`: build a converter
+/// from `config` (default when omitted), convert `path` into `work_dir`, and
+/// hand back the markdown together with every key `last_report()` returns
+/// (`status`, `pages_total`, `pages_done`, `pages_fast`, `pages_surgical`,
+/// `pages_full_structure`, `issues`, `stage_timings`) for the same run.
+/// `cache_dir=None` resolves the standard hub cache; the same 256 MiB input
+/// limit and progress hooks as the other convert functions apply.
+#[pyfunction]
+#[pyo3(signature = (path, work_dir, config=None, cache_dir=None, should_continue=None, on_page=None, on_phase=None))]
+fn convert_document<'py>(
+    py: Python<'py>,
+    path: &str,
+    work_dir: &str,
+    config: Option<&PyConverterConfig>,
+    cache_dir: Option<&str>,
+    should_continue: Option<Bound<'py, PyAny>>,
+    on_page: Option<Bound<'py, PyAny>>,
+    on_phase: Option<Bound<'py, PyAny>>,
+) -> PyResult<Bound<'py, pyo3::types::PyDict>> {
+    let cbs = PyCallbacks {
+        lint: None,
+        should_continue,
+        on_page,
+        on_phase,
+    };
+    let hooks = hooks_from(&cbs);
+    let cfg = config.map(|c| c.inner.clone()).unwrap_or_default();
+    let default_cache;
+    let cache: &std::path::Path = match cache_dir {
+        Some(d) => std::path::Path::new(d),
+        None => {
+            default_cache = hf_hub::resolve_cache_dir();
+            default_cache.as_path()
+        }
+    };
+    let mut converter = HybridConverter::new(cfg, cache);
+    let out = converter
+        .convert_document(
+            std::path::Path::new(path),
+            std::path::Path::new(work_dir),
+            &hooks,
+        )
+        .map_err(to_py_err)?;
+    let dict = report_dict(py, &out.report)?;
+    dict.set_item("markdown", &out.markdown)?;
+    Ok(dict)
 }
 
 /// Offline converter-model cache status (hub-cache alignment): one report
@@ -1274,6 +1378,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyConverterConfig>()?;
     m.add_class::<PyHybridConverter>()?;
     m.add_function(wrap_pyfunction!(convert_to_markdown, m)?)?;
+    m.add_function(wrap_pyfunction!(convert_document, m)?)?;
     m.add_class::<PyConvertedDocument>()?;
     m.add_class::<PyExcelDocument>()?;
     m.add_function(wrap_pyfunction!(convert_excel, m)?)?;
