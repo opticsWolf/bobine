@@ -62,6 +62,21 @@ parser, and each one is listed.
   unchanged**: `full_structure_page_markdown` and `surgical_page_markdown` keep
   their signatures and now call the named stages in the order the single body
   ran them, so every fixture's Markdown stays byte-identical.
+- **`RuntimeOpts::document_timeout_secs: Option<f64>` (rung 4).** A wall-clock
+  budget for one PDF run, in seconds, with `None` (the default) meaning no
+  limit; Python spells it `ConverterConfig(document_timeout_secs=...)`, a
+  keyword appended last so positional callers keep working. When the budget
+  has passed, the run stops at the next **page boundary** exactly as a
+  `should_continue` cancellation does and ends as `RunStatus::PartialSuccess`
+  with one new issue kind, `IssueKind::Timeout` (`"timeout"`, serde and
+  `as_str()` the same, doc: "the document timeout stopped the run before this
+  page"). Cancellation by the caller's hook still wins and still reports
+  `Cancelled`. `validate()` and the Python constructor refuse `0`, negative
+  values, `nan` and `inf`. Two caveats, both documented on the field: the
+  budget is checked only between pages, so a single slow page (a model decode,
+  an OCR pass) can overrun it, and non-PDF formats — office documents, JATS,
+  text, bytes — convert in one step and are not interrupted at all. With the
+  option unset nothing changes: same output, byte for byte.
 
 ### Behaviour changes
 

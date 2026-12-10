@@ -57,6 +57,10 @@ class ConverterConfig:
     `precision` maps onto model_precision / model_quantization and is
     authoritative when set; setting both is refused.
 
+    `document_timeout_secs` caps one PDF run at a wall-clock budget (None,
+    the default, means no limit): the run stops at the next page boundary
+    and reports "partial_success" with a "timeout" issue.
+
     ort_providers: execution-provider priority, e.g.
     ["CUDAExecutionProvider", "CPUExecutionProvider"]. Requires pointing
     ORT_DYLIB_PATH at a GPU-enabled ONNX Runtime library; requests degrade
@@ -125,6 +129,7 @@ class ConverterConfig:
         validate_math: bool = False,
         emit_provenance_comments: bool = False,
         max_formula_attachment_bytes: int = 1048576,
+        document_timeout_secs: float | None = None,
     ) -> None: ...
     @property
     def ort_providers(self) -> list[str]: ...
@@ -193,6 +198,19 @@ class ConverterConfig:
     def device(self) -> str: ...
     @property
     def precision(self) -> str: ...
+    @property
+    def document_timeout_secs(self) -> float | None:
+        '''Wall-clock budget for one PDF run, in seconds (None = no limit).
+
+        A run that passes it stops at the next page boundary and reports
+        "partial_success" with one "timeout" issue, the way a cancelled run
+        stops — but a caller's should_continue cancellation still wins and
+        still reports "cancelled". Checked between pages only, so one slow
+        page can overrun it; non-PDF formats (office documents, JATS, text,
+        bytes) convert in one step and are not interrupted. The constructor
+        refuses 0, negative values, nan and inf with ValueError.
+        '''
+        ...
     @property
     def model_precision(self) -> ModelPrecision: ...
     @property
@@ -265,8 +283,8 @@ class HybridConverter:
         "partial_success", "cancelled"), "pages_total", "pages_done",
         "pages_fast", "pages_surgical", "pages_full_structure", "issues"
         (list of {"page", "kind", "message"} where kind is
-        "model_fallback", "structured_math_unreadable", "image_extraction"
-        or "cancelled"), "stage_timings" (list of {"stage", "seconds",
+        "model_fallback", "structured_math_unreadable", "image_extraction",
+        "cancelled" or "timeout"), "stage_timings" (list of {"stage", "seconds",
         "calls"} — one entry per page stage that ran, summed over the run
         and in the order the stages first ran, empty when no stage ran)}.
         A non-PDF run reports "success" with zero pages.

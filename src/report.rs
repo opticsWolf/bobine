@@ -26,8 +26,9 @@ pub enum RunStatus {
     #[default]
     Success,
     /// The document converted, but at least one page degraded: an ONNX pass
-    /// failed and fell back, an image could not be extracted, or tagged math
-    /// could not be read.
+    /// failed and fell back, an image could not be extracted, tagged math
+    /// could not be read, or the document timeout stopped the run before the
+    /// last page.
     PartialSuccess,
     /// A progress/cancellation hook stopped the run before the last page.
     Cancelled,
@@ -58,17 +59,20 @@ pub enum IssueKind {
     ImageExtraction,
     /// A cancellation hook stopped the run on this page.
     Cancelled,
+    /// The document timeout stopped the run before this page.
+    Timeout,
 }
 
 impl IssueKind {
     /// Snake-case name (`"model_fallback"`, `"structured_math_unreadable"`,
-    /// `"image_extraction"`, `"cancelled"`).
+    /// `"image_extraction"`, `"cancelled"`, `"timeout"`).
     pub fn as_str(&self) -> &'static str {
         match self {
             IssueKind::ModelFallback => "model_fallback",
             IssueKind::StructuredMathUnreadable => "structured_math_unreadable",
             IssueKind::ImageExtraction => "image_extraction",
             IssueKind::Cancelled => "cancelled",
+            IssueKind::Timeout => "timeout",
         }
     }
 }
@@ -238,6 +242,8 @@ mod tests {
         );
         assert_eq!(IssueKind::ImageExtraction.as_str(), "image_extraction");
         assert_eq!(IssueKind::Cancelled.as_str(), "cancelled");
+        assert_eq!(IssueKind::Timeout.as_str(), "timeout");
+        assert_eq!(serde_json::to_value(IssueKind::Timeout).unwrap(), "timeout");
 
         let issue = PageIssue::new(3, IssueKind::ImageExtraction, "boom");
         let json = serde_json::to_value(&issue).unwrap();

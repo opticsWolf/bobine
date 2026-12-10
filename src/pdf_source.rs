@@ -1233,11 +1233,24 @@ pub(crate) mod fake {
     /// A synthetic multi-page document.
     pub(crate) struct FakePdf {
         pub pages: Vec<FakePage>,
+        /// Extra wall-clock time each page costs (default: none). Lets a test
+        /// put a real gap between pages instead of racing the clock — the
+        /// document-timeout tests need `page_markdown` to take measurable
+        /// time.
+        pub page_delay: Option<std::time::Duration>,
     }
 
     impl FakePdf {
         pub fn new(pages: Vec<FakePage>) -> Self {
-            Self { pages }
+            Self {
+                pages,
+                page_delay: None,
+            }
+        }
+
+        pub fn with_page_delay(mut self, delay: std::time::Duration) -> Self {
+            self.page_delay = Some(delay);
+            self
         }
     }
 
@@ -1253,6 +1266,9 @@ pub(crate) mod fake {
         }
 
         fn page_markdown(&mut self, index: usize) -> Result<String> {
+            if let Some(delay) = self.page_delay {
+                std::thread::sleep(delay);
+            }
             self.pages[index]
                 .md
                 .clone()
