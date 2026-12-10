@@ -281,6 +281,12 @@ the rung-3 scope: `extract_embedded_math_sources` 25, `split_section_prefix` 19,
 stages), `structured_math_for_page` 17, `interleave_images` 16,
 `convert_pdf_source` 16.
 
+After rung 4 (2026-12-10): no function moved. The new entry points stay at 3
+or below (`convert_document` 1 in Rust, 3 in the Python binding; `report_dict`
+3; `stop_before_page` 2, `deadline_passed` 2, `validate_document_timeout_secs`
+3), and `convert_pdf_source` holds at 16 because the cancel and timeout checks
+moved into `stop_before_page`.
+
 Re-run after each rung:
 
 ```bash
