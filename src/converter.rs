@@ -20,7 +20,7 @@ use crate::rapid_layout::LayoutRegion;
 use crate::render_gate::{
     GateAction, RenderGateStats, gate_tokens, render_gate_decision, version_in_scope, word_jaccard,
 };
-use crate::report::{ConversionReport, IssueKind, PageIssue, RunStatus, Stage};
+use crate::report::{ConversionReport, ConvertedOutput, IssueKind, PageIssue, RunStatus, Stage};
 
 /// Progress, cancellation and phase hooks for long-running conversions.
 ///
@@ -1584,8 +1584,53 @@ impl HybridConverter {
         }
     }
 
+    /// Convert one document and return its markdown together with the run's
+    /// report (0.11, rung 4).
+    ///
+    /// The canonical entry point: the pipeline entry-point guards (an open
+    /// converter, an existing source inside the size limit, `work_dir`
+    /// created), one dispatch by [`InputFormat::detect`], and the
+    /// [`ConversionReport`] that dispatch wrote. `report` is the same value
+    /// [`Self::last_report`] returns after the call, captured with the
+    /// markdown so a caller needs one call instead of a convert and a
+    /// follow-up question.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use bobine::{ConverterConfig, HybridConverter, ProgressHooks};
+    ///
+    /// let mut conv = HybridConverter::new(
+    ///     ConverterConfig::default(),
+    ///     std::path::Path::new("/tmp/cache"),
+    /// );
+    /// let out = conv.convert_document(
+    ///     std::path::Path::new("paper.pdf"),
+    ///     std::path::Path::new("/tmp/out"),
+    ///     &ProgressHooks::default(),
+    /// )?;
+    /// println!("{} pages, {:?}", out.report.pages_done, out.report.status);
+    /// # Ok::<(), bobine::BobineError>(())
+    /// ```
+    pub fn convert_document(
+        &mut self,
+        path: &Path,
+        work_dir: &Path,
+        hooks: &ProgressHooks<'_>,
+    ) -> Result<ConvertedOutput> {
+        self.verify_source(path)?;
+        let format = InputFormat::detect(path)?;
+        std::fs::create_dir_all(work_dir)?;
+        let markdown = self.convert_format(path, format, work_dir, hooks)?;
+        Ok(ConvertedOutput {
+            markdown,
+            report: self.last_report.clone(),
+        })
+    }
+
     /// Convert one document to markdown on this converter.
     ///
+    /// [`Self::convert_document`] for a caller that only wants the markdown.
     /// The body of the pipeline's free function, on an object the caller
     /// holds: dispatch by [`InputFormat::detect`] (PDF → the ONNX slots,
     /// Office → office_oxide, JATS → its parser, text → read as UTF-8) and
@@ -1597,10 +1642,8 @@ impl HybridConverter {
         work_dir: &std::path::Path,
         hooks: &ProgressHooks<'_>,
     ) -> crate::error::Result<String> {
-        self.verify_source(path)?;
-        let format = InputFormat::detect(path)?;
-        std::fs::create_dir_all(work_dir)?;
-        self.convert_format(path, format, work_dir, hooks)
+        self.convert_document(path, work_dir, hooks)
+            .map(|output| output.markdown)
     }
 
     /// [`Self::convert_to_markdown_with`] on a format the caller detected.
@@ -1708,12 +1751,20 @@ impl HybridConverter {
     // Top-level dispatch
     // ==================================================================
 
+    /// Convert one source to markdown, dispatch by [`InputFormat::detect`].
+    ///
+    /// The size guard only: no `ensure_open`, no `create_dir_all`. That
+    /// behaviour is frozen for direct callers; [`Self::convert_document`] is
+    /// the preferred call, and the report-returning one.
     pub fn convert(&mut self, input: &Path, work_dir: &Path) -> Result<String> {
         crate::input_limits::ensure_input_file_size(input)?;
         self.convert_with(input, work_dir, &ProgressHooks::default())
     }
 
     /// [`Self::convert`] with caller hooks (the Python binding's `convert`).
+    ///
+    /// Same size-guard-only behaviour; [`Self::convert_document`] is the
+    /// preferred call.
     #[cfg(feature = "extension-module")]
     pub(crate) fn convert_with_hooks(
         &mut self,
@@ -1800,7 +1851,8 @@ impl HybridConverter {
     ///
     /// Emits the same phase pairs as the path routes ([`Phase::Source`] and
     /// [`Phase::Assemble`]) and resets [`Self::last_report`], so a caller sees
-    /// one run either way.
+    /// one run either way. For markdown and report in one call, convert a
+    /// path with [`Self::convert_document`].
     pub fn convert_bytes(
         &mut self,
         name: &str,
@@ -1860,7 +1912,8 @@ impl HybridConverter {
     ///
     /// [`InputFormat::detect`] applies the same check before it reports
     /// [`InputFormat::Text`], so the dispatcher only gets here for text; the
-    /// guard stays for direct callers.
+    /// guard stays for direct callers. [`Self::convert_document`] is the
+    /// preferred call.
     pub fn convert_text(&mut self, input: &Path) -> Result<String> {
         crate::input_limits::ensure_input_file_size(input)?;
         if binaryornot_rs::check::is_binary(input, true).map_err(BobineError::Io)? {
@@ -1876,6 +1929,10 @@ impl HybridConverter {
     // PDF conversion
     // ==================================================================
 
+    /// Convert a PDF to markdown, fast path and ONNX passes per the config.
+    ///
+    /// [`Self::convert_document`] is the preferred call (markdown plus the
+    /// run's report in one hand-back).
     pub fn convert_pdf(&mut self, path: &Path, work_dir: &Path) -> Result<String> {
         self.convert_pdf_with(path, work_dir, &ProgressHooks::default())
     }

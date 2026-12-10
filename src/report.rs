@@ -222,6 +222,27 @@ impl ConversionReport {
     }
 }
 
+/// One conversion's Markdown together with the report it produced (0.11,
+/// rung 4).
+///
+/// Returned by
+/// [`HybridConverter::convert_document`](crate::converter::HybridConverter::convert_document),
+/// the entry point for a caller that wants both: the markdown is what
+/// [`convert_to_markdown_with`](crate::converter::HybridConverter::convert_to_markdown_with)
+/// returns for the same source, and `report` is the same value
+/// [`last_report`](crate::converter::HybridConverter::last_report) returns
+/// after the call, captured together so one call cannot describe another
+/// run.
+#[non_exhaustive]
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ConvertedOutput {
+    /// The converted document.
+    pub markdown: String,
+    /// What the run that produced `markdown` did: status, page counters,
+    /// page issues and per-stage timings.
+    pub report: ConversionReport,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -327,5 +348,24 @@ mod tests {
             report.stage_timings[0].seconds > report.stage_timings[1].seconds,
             "totals accumulate, they do not overwrite"
         );
+    }
+
+    #[test]
+    fn converted_output_serializes_markdown_beside_the_report() {
+        let out = ConvertedOutput {
+            markdown: "# Hi\n".to_string(),
+            report: ConversionReport {
+                status: RunStatus::Cancelled,
+                pages_total: 3,
+                pages_done: 1,
+                ..Default::default()
+            },
+        };
+        let json = serde_json::to_value(&out).unwrap();
+        assert_eq!(json["markdown"], "# Hi\n");
+        assert_eq!(json["report"]["status"], "cancelled");
+        assert_eq!(json["report"]["pages_done"], 1);
+        // The report is carried whole, not summarized.
+        assert!(json["report"]["stage_timings"].is_array());
     }
 }

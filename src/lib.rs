@@ -62,7 +62,9 @@ pub use pipeline::{ConvertedDocument, LintOutcome};
 pub use progress::{Phase, PhaseEvent};
 pub use rapid_table::RapidTable;
 pub use render_gate::{GateAction, RENDER_GATE_CUTOFF, RenderGateStats};
-pub use report::{ConversionReport, IssueKind, PageIssue, RunStatus, Stage, StageTiming};
+pub use report::{
+    ConversionReport, ConvertedOutput, IssueKind, PageIssue, RunStatus, Stage, StageTiming,
+};
 pub use sanitize::{SanitizeOutcome, sanitize_latex};
 pub use tables::html_tables_to_gfm;
 pub use tex_teller::TexTeller;
