@@ -72,6 +72,11 @@ src/
 ├── pdf_math_raw.rs   Bounded raw-object lookup for formula /AF, /A, /Alt, /NS
 ├── math_render.rs    Optional cached KaTeX validation / markup export
 ├── input_limits.rs   Shared path and in-memory source-size checks
+├── ir.rs             Document IR (0.11 rung 5): ConvertedIr / Node / NodeId /
+│                     Item / Provenance / BBox / PageRender; numeric ids
+│                     (JSON `#/texts/3`-style pointers on serde)
+├── export/           Exporters over the IR: markdown.rs is the byte-exact
+│                     Markdown renderer (page join, tail, galleries, title)
 ├── jats.rs           JATS XML → GFM: convert_jats_str + JatsDocument
 │                     (inline $…$ fused, display $$…\tag{N}$$, GFM tables,
 │                     figure ![alt](href) links, sections/back-matter;
@@ -98,9 +103,10 @@ Dependency direction: `pipeline → converter → engine → (tex_teller |
 rapid_layout | rapid_ocr | rapid_table | rapid_potatr)`; `converter → tables`,
 `converter → pdf_source | math_source | math_render`,
 `pdf_source → pdf_math_raw | math_source | input_limits`,
-`converter → excel | office_images | input_limits`;
-`pipeline → excel` (workbook siblings); `documents/assets` sit beside the
-pipeline layer. No cycles.
+`converter → excel | office_images | input_limits`; `converter → ir`
+(builds the IR alongside Markdown), `export::markdown → ir` plus the pure
+Markdown post-processing helpers in `converter`; `pipeline → excel` (workbook
+siblings); `documents/assets` sit beside the pipeline layer. No cycles.
 
 ---
 
@@ -132,6 +138,32 @@ Routing signals (mirroring the Python heuristics):
   (`cmmi`, `cmsy`, `cmex`, …) or unicode math ranges (Greek, U+2200–22FF,
   U+1D400–1D7FF, …) above `math_char_threshold`.
 - **Scanned**: fewer than `scanned_text_threshold` chars + page has images.
+
+### IR alongside Markdown (0.11 rung 5)
+
+```
+converter (String path stays source of truth)
+  ├── fast / surgical / attached-JATS / non-PDF
+  │     → one Item::PageText per page (or per document)
+  └── full-structure fs_region_dispatch / fs_assemble (PageWork)
+        → typed Text / Caption / Table / Formula / Picture nodes
+          (one per rendered region block, page + PDF-point bbox provenance)
+                    │
+                    ▼
+       ConvertedIr { nodes, page_separator, promote_title,
+                     embedded_math_tail, page_render }
+         → ConvertedOutput::ir · HybridConverter::last_ir()
+         → export::markdown::render_markdown(&ir) == returned Markdown
+```
+
+The IR is built alongside the existing `String` conversion, never replacing
+it in this rung: `convert`, `convert_bytes`, `convert_document` and the
+ingest pipeline return exactly what they did before. Per-page transforms that
+happen after region dispatch (structured-math splices, heading promotion, code
+fences, gallery sources) are recorded in `PageRender` entries; page joining,
+embedded-math tail and `promote_document_title` are fields on `ConvertedIr`,
+so `export::markdown::render_markdown` needs no converter state. Rung 6 adds
+JSON and chunk exporters over the same model.
 
 ### `convert()` dispatch
 

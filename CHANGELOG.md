@@ -2,7 +2,7 @@
 
 ## [Unreleased]
 
-The 0.11 ladder's first four rungs. Rung 1 (below, "Breaking changes /
+The 0.11 ladder's first five rungs. Rung 1 (below, "Breaking changes /
 migration") is the one-time breaking cleanup: the flattened config (JSON/TOML)
 form still parses exactly as before. Rung 2 ("Added" / "Behaviour changes") is
 additive — no existing public item changed shape or meaning. Rung 3 splits the
@@ -10,12 +10,44 @@ two page functions into named stages and reports their wall-clock time: new
 types and one new report field, no output change. Rung 4 adds the
 result-returning entry point (markdown and report from one call) without
 routing anything differently, plus an opt-in per-document timeout (off by
-default). Goldens stay
-byte-identical; the behaviour changes are in *which* files route to which
-parser, and each one is listed.
+default). Rung 5 builds a document IR alongside every conversion, projects it
+back to Markdown through `export::markdown::render_markdown`, and exposes it
+on `ConvertedOutput::ir` and `last_ir()`; no Python API changes in this rung.
+Goldens stay byte-identical; the behaviour changes are in *which* files route
+to which parser, and each one is listed.
 
 ### Added
 
+- **Document IR skeleton (rung 5): `src/ir.rs`, `src/export/markdown.rs`.**
+  Every conversion now also builds a `ConvertedIr` (a reading-order list of
+  `Node { id, item, provenance }` plus document-level render data), re-exported
+  from the crate root with `ConvertedIr`, `Node`, `NodeId`, `Item`,
+  `Provenance`, `BBox`, `MathSplice` and `PageRender` — all `#[non_exhaustive]`
+  and `Debug, Clone, PartialEq, Serialize, Deserialize`. `NodeId` is numeric
+  in Rust and serializes as a per-kind JSON pointer (`#/texts/3`,
+  `#/tables/0`, `#/formulas/1`, `#/pictures/2`, …) that deserializes back.
+  `Item` is `PageText`, `Text`, `Caption`, `Table`, `Formula` (with cheap
+  `latex` when the fragment is a standalone display block) and `Picture`
+  (with `src` when readable from the emitted link). The fast PDF path, the
+  surgical path, the attached-JATS early return, and every non-PDF route
+  (Office, JATS, text, `convert_bytes`) emit one `Item::PageText` per page or
+  per document; the full-structure path emits typed nodes from region dispatch
+  (`fs_region_dispatch`, `fs_assemble`, `PageWork`), one node per rendered
+  region block with page + bbox provenance in PDF points (top-left origin).
+  The new
+  `export::markdown::render_markdown(&ConvertedIr) -> String` (also re-exported
+  as `bobine::render_markdown`) reproduces the returned Markdown byte for byte,
+  including `"\n\n---\n\n"` page joins, the embedded-math tail, structured-math
+  splices, heading promotion, code fences, image galleries and
+  `promote_document_title`. `ConvertedOutput` gains `pub ir: ConvertedIr`, and
+  `HybridConverter::last_ir(&self) -> &ConvertedIr` returns the last run's IR
+  alongside `last_report()`, reset on every run. **The String path stays the
+  source of truth and `convert*` return values are unchanged; no Python API
+  changed in this rung.** Tests assert side-by-side that
+  `render_markdown(&output.ir) == output.markdown` and that the IR survives a
+  JSON round-trip (with string `#/kind/n` ids) inside the existing fast,
+  figure, model, office, JATS and text tests (`tests/common/mod.rs`), with
+  unit tests for `NodeId` (de)serialization and every `Item` renderer.
 - **`HybridConverter::convert_document(path, work_dir, hooks)` →
   `ConvertedOutput` (rung 4).** One call returns both halves of a conversion:
   `ConvertedOutput { markdown, report }` (`#[non_exhaustive]`, `Clone`,

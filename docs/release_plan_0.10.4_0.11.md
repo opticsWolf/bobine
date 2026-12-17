@@ -287,6 +287,17 @@ or below (`convert_document` 1 in Rust, 3 in the Python binding; `report_dict`
 3), and `convert_pdf_source` holds at 16 because the cancel and timeout checks
 moved into `stop_before_page`.
 
+After rung 5 (2026-12-17): no existing function's complexity rose. The new
+functions are all at 7 or below: `ir::Item.family_index` 7,
+`export::markdown::apply_page_render` 6, `gallery_sources` 6,
+`structured_math_ops` 5, `export::markdown::page_chunks` 4,
+`apply_structured_math` 3,
+`record_page_ir`/`record_text_page_ir`/`routed_full_page`/`append_gallery`
+3, `render_markdown` 2, and the remaining `ir`/converter/`export::markdown`
+helpers 1–2. `convert_pdf_source` 16, `fs_region_dispatch` 11 and
+`route_page_inner` 11 hold; `merge_structured_math` 7 → 1 and `route_page`
+4 → 3. New-code functions stay far below 12.
+
 Re-run after each rung:
 
 ```bash

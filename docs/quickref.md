@@ -88,6 +88,35 @@ let out = conv.convert_document(
 println!("{:?} {} pages", out.report.status, out.report.pages_done);
 ```
 
+## Document IR (0.11)
+
+Each conversion also builds a `bobine::ConvertedIr` in Rust (no Python API
+change in this rung): `ConvertedOutput::ir` carries it with the markdown and
+report, and `HybridConverter::last_ir()` returns the last run's IR. Nodes are
+`Item::PageText` per page/document on the fast, surgical, JATS and non-PDF
+routes, or typed `Text` / `Caption` / `Table` / `Formula` / `Picture` nodes
+with page + PDF-point bbox provenance on the full-structure route. `NodeId`s
+are numeric in Rust and `#/texts/3`-style string pointers in JSON; the whole
+IR serializes and deserializes with `serde_json`.
+
+```rust
+use bobine::{ConverterConfig, HybridConverter, ProgressHooks, render_markdown};
+
+let mut conv = HybridConverter::new(ConverterConfig::default(), std::path::Path::new("/tmp/cache"));
+let out = conv.convert_document(
+    std::path::Path::new("paper.pdf"),
+    std::path::Path::new("/tmp/out"),
+    &ProgressHooks::default(),
+)?;
+// Out.ir is the document; the renderer reproduces `out.markdown` byte for byte.
+assert_eq!(render_markdown(&out.ir), out.markdown);
+```
+
+`export::markdown::render_markdown` also owns the document-level render steps
+(page join `"\n\n---\n\n"`, embedded-math tail, galleries, both heading/title
+promotion passes and per-page math splices), so the IR — not a hidden string —
+is what future JSON/chunk exporters will read.
+
 ## Public API (`import bobine`)
 
 | Symbol | Purpose |

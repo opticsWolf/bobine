@@ -21,6 +21,7 @@
 - [Formula OCR](#formula-ocr) · [OCR batching](#ocr-batching)
 - [Office documents](#office-documents) · [Output contract](#output-contract)
 - [Format detection](#format-detection)
+- [Document IR (0.11)](#document-ir-011)
 - [Module layout](#module-layout) · [Testing](#testing)
 - [Docs](#docs) · [License](#license)
 
@@ -405,6 +406,32 @@ whose root element is `<article>` and skips other XML. See the
 [proposal](https://github.com/opticsWolf/bobine/blob/main/docs/proposal_jats_mml.md)
 for the P-A→P-D ladder (sanitizer, benchmark harness, okfgraph/gossamer
 phases).
+
+## Document IR (0.11)
+
+Every conversion builds a structured `ConvertedIr` alongside the Markdown
+string. Fast, surgical, attached-JATS and non-PDF routes emit one
+`Item::PageText` per page/document; the full-structure path emits typed
+`Text` / `Caption` / `Table` / `Formula` / `Picture` nodes with page + bbox
+provenance. Rust callers read it from `ConvertedOutput::ir` or
+`HybridConverter::last_ir()`, and `bobine::export::markdown::render_markdown`
+projects it back to the exact Markdown that `convert*` returns (including page
+joins, galleries, embedded-math tail and title promotion). `NodeId`s serialize
+as per-kind pointers such as `#/texts/3`, `#/tables/0`; the IR round-trips
+through `serde_json`. This rung adds the skeleton only — Python APIs are
+unchanged until rung 6's exporters.
+
+```rust
+use bobine::{ConverterConfig, HybridConverter, ProgressHooks, render_markdown};
+
+let mut conv = HybridConverter::new(ConverterConfig::default(), std::path::Path::new("/tmp/cache"));
+let out = conv.convert_document(
+    std::path::Path::new("paper.pdf"),
+    std::path::Path::new("/tmp/out"),
+    &ProgressHooks::default(),
+)?;
+assert_eq!(render_markdown(&out.ir), out.markdown);
+```
 
 ## Output contract
 
