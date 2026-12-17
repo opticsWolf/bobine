@@ -11,6 +11,8 @@ use std::path::{Path, PathBuf};
 use bobine::pipeline::is_supported;
 use bobine::{ConverterConfig, HybridConverter, InputFormat};
 
+mod common;
+
 fn fixtures() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
 }
@@ -198,6 +200,7 @@ fn non_article_xml_converts_as_text() {
     let mut conv = converter(&dir);
     let md = conv.convert(&config, &dir.join("work")).unwrap();
     assert_eq!(md, "<config><setting key=\"a\"/></config>\n");
+    common::assert_ir_consistency(conv.last_ir(), &md);
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -239,6 +242,7 @@ fn convert_bytes_handles_text() {
         )
         .unwrap();
     assert_eq!(md, "# Notes\n\nbody\n");
+    common::assert_ir_consistency(conv.last_ir(), &md);
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -264,6 +268,7 @@ fn convert_bytes_handles_jats() {
         md.starts_with('#'),
         "JATS markdown starts with a title: {md}"
     );
+    common::assert_ir_consistency(conv.last_ir(), &md);
     // Same staging as the path route: the markdown lands in `work_dir`.
     let staged = work.join(format!("{}.md", name.trim_end_matches(".xml")));
     assert_eq!(std::fs::read_to_string(staged).unwrap(), md);

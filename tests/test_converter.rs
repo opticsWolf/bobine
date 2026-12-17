@@ -11,6 +11,8 @@ use std::path::PathBuf;
 
 use bobine::{ConverterConfig, HybridConverter, RoutingMode};
 
+mod common;
+
 fn temp_dir() -> PathBuf {
     std::env::temp_dir().join("bobine_test")
 }
@@ -47,6 +49,7 @@ fn text_file_conversion() {
 
     let md = conv.convert(&txt, &temp_dir().join("text_out")).unwrap();
     assert_eq!(md, "# Hello\n\nWorld");
+    common::assert_ir_consistency(conv.last_ir(), &md);
 }
 
 #[test]
@@ -58,6 +61,7 @@ fn text_file_with_unicode() {
 
     let md = conv.convert(&txt, &temp_dir().join("unicode_out")).unwrap();
     assert_eq!(md, "αβγ δ\n\n数学");
+    common::assert_ir_consistency(conv.last_ir(), &md);
 }
 
 // ======================================================================

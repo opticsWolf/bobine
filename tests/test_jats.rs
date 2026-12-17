@@ -7,6 +7,8 @@
 
 use std::path::Path;
 
+mod common;
+
 /// (paper id, expected formula count, expected figure count).
 const CORPUS: &[(&str, usize, usize)] = &[
     ("bio-medsea-2010", 0, 14),
@@ -23,7 +25,34 @@ const CORPUS: &[(&str, usize, usize)] = &[
 
 fn convert(id: &str) -> bobine::JatsOutput {
     let xml = std::fs::read_to_string(format!("ikat-corpus/jats/{id}.xml")).unwrap();
-    bobine::convert_jats_str(&xml).unwrap()
+    let out = bobine::convert_jats_str(&xml).unwrap();
+    assert_converter_ir(&xml, &out.markdown);
+    out
+}
+
+/// The converter JATS route emits one PageText whose render equals the
+/// returned markdown and round-trips through JSON.
+fn assert_converter_ir(xml: &str, expected: &str) {
+    let dir = std::env::temp_dir().join(format!(
+        "bobine_jats_ir_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let work = dir.join("work");
+    std::fs::create_dir_all(&dir).unwrap();
+    let source = dir.join("article.xml");
+    std::fs::write(&source, xml).unwrap();
+    let cfg = bobine::ConverterConfig::default().with_routing_mode(bobine::RoutingMode::Never);
+    let mut conv = bobine::HybridConverter::new(cfg, &dir.join("cache"));
+    let out = conv
+        .convert_document(&source, &work, &bobine::ProgressHooks::default())
+        .unwrap();
+    assert_eq!(out.markdown, expected, "converter JATS markdown");
+    common::assert_ir_consistency(&out.ir, &out.markdown);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Unescaped dollars must pair up (prose dollars are `\$`-escaped).

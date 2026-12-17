@@ -27,7 +27,11 @@
 
 use std::path::{Path, PathBuf};
 
-use bobine::{BobineError, ConverterConfig, HybridConverter, IssueKind, RoutingMode, TextOpts};
+use bobine::{
+    BobineError, ConverterConfig, HybridConverter, IssueKind, ProgressHooks, RoutingMode, TextOpts,
+};
+
+mod common;
 
 /// The model-routing corpus: one scanned raster (no text layer → layout+OCR),
 /// one born-digital table (Auto routes it to the fast path, so its golden
@@ -156,8 +160,8 @@ fn check_fixture(
         )));
     }
 
-    let md = match conv.convert_pdf(fixture, &work) {
-        Ok(md) => md,
+    let out = match conv.convert_document(fixture, &work, &ProgressHooks::default()) {
+        Ok(out) => out,
         Err(e) if is_model_load_error(&e) => {
             return Ok(Outcome::Skipped(format!(
                 "{tag}/{name}: conversion failed on model load: {e}"
@@ -165,6 +169,8 @@ fn check_fixture(
         }
         Err(e) => return Err(format!("{tag}/{name}: conversion failed: {e}")),
     };
+    common::assert_ir_consistency(&out.ir, &out.markdown);
+    let md = out.markdown;
     // A model failure mid-document degrades to the fast path with only a
     // warn!; without this check such a run could match a golden by accident.
     let fallbacks: Vec<String> = conv

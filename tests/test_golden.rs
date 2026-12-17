@@ -9,7 +9,9 @@
 
 use std::path::{Path, PathBuf};
 
-use bobine::{ConverterConfig, HybridConverter, RenderOpts, RoutingMode, TextOpts};
+use bobine::{ConverterConfig, HybridConverter, ProgressHooks, RenderOpts, RoutingMode, TextOpts};
+
+mod common;
 
 fn normalize(md: &str) -> String {
     md.replace("\r\n", "\n")
@@ -83,7 +85,11 @@ fn check_fixture(
     std::fs::create_dir_all(&work).unwrap();
 
     let mut conv = HybridConverter::new(config.clone(), &work);
-    let md = conv.convert_pdf(fixture, &work).unwrap();
+    let out = conv
+        .convert_document(fixture, &work, &ProgressHooks::default())
+        .unwrap();
+    common::assert_ir_consistency(&out.ir, &out.markdown);
+    let md = out.markdown;
     let normalized = normalize(&md);
     let golden_path = golden_path_for(golden_path);
 

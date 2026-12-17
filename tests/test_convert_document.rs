@@ -15,6 +15,8 @@ use std::path::{Path, PathBuf};
 
 use bobine::{ConverterConfig, HybridConverter, ProgressHooks, RoutingMode, RunStatus};
 
+mod common;
+
 fn temp_dir(tag: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!(
         "bobine_convert_document_{}_{}_{}",
@@ -66,6 +68,7 @@ fn text_file_returns_its_markdown_and_a_success_report() {
     let out = conv
         .convert_document(&source, &work, &ProgressHooks::default())
         .unwrap();
+    common::assert_ir_consistency(&out.ir, &out.markdown);
     assert_eq!(out.markdown, "# Hi\n\nBody text.\n");
     assert_eq!(out.report.status, RunStatus::Success);
     assert_eq!(out.report.pages_total, 0, "a text file has no pages");
@@ -97,6 +100,7 @@ fn jats_file_returns_its_markdown_and_a_success_report() {
     let out = conv
         .convert_document(&source, &work, &ProgressHooks::default())
         .unwrap();
+    common::assert_ir_consistency(&out.ir, &out.markdown);
     assert!(out.markdown.starts_with("# Test paper"), "{}", out.markdown);
     assert!(out.markdown.contains("## Intro"));
     assert!(
@@ -171,6 +175,7 @@ fn a_cancelled_pdf_returns_the_pages_it_made_with_status_cancelled() {
         .convert_document(&source, &dir.join("work"), &hooks)
         .unwrap();
 
+    common::assert_ir_consistency(&out.ir, &out.markdown);
     assert_eq!(pages.get(), 1, "one page converted, then stopped");
     assert_eq!(out.report.status, RunStatus::Cancelled);
     assert!(
