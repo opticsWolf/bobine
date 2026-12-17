@@ -9,9 +9,11 @@ pub mod documents;
 pub mod engine;
 pub mod error;
 pub mod excel;
+pub mod export;
 pub mod format;
 pub mod hub_cache;
 pub mod input_limits;
+pub mod ir;
 pub mod jats;
 pub mod math_render;
 pub mod math_source;
@@ -47,8 +49,10 @@ pub use excel::{
     CellData, CellJson, ExcelDocument, SheetData, convert_excel, excel_to_json, sheets_to_csv,
     sheets_to_markdown,
 };
+pub use export::markdown::render_markdown;
 pub use format::InputFormat;
 pub use input_limits::MAX_INPUT_FILE_BYTES;
+pub use ir::{BBox, ConvertedIr, Item, MathSplice, Node, NodeId, PageRender, Provenance};
 pub use jats::{JatsDocument, JatsOutput, convert_jats_str};
 #[cfg(feature = "math-export")]
 pub use math_render::render_math_markup;

@@ -17,6 +17,8 @@
 //! [`PageIssue::new`], and [`RunStatus`]/[`IssueKind`] names are frozen by
 //! [`RunStatus::as_str`]/[`IssueKind::as_str`] (serde emits the same words).
 
+use crate::ir::ConvertedIr;
+
 /// How the last conversion run ended.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
@@ -227,16 +229,17 @@ impl ConversionReport {
 }
 
 /// One conversion's Markdown together with the report it produced (0.11,
-/// rung 4).
+/// rung 4) and its document IR (rung 5).
 ///
 /// Returned by
 /// [`HybridConverter::convert_document`](crate::converter::HybridConverter::convert_document),
-/// the entry point for a caller that wants both: the markdown is what
+/// the entry point for a caller that wants all three: the markdown is what
 /// [`convert_to_markdown_with`](crate::converter::HybridConverter::convert_to_markdown_with)
-/// returns for the same source, and `report` is the same value
+/// returns for the same source, `report` is the same value
 /// [`last_report`](crate::converter::HybridConverter::last_report) returns
-/// after the call, captured together so one call cannot describe another
-/// run.
+/// after the call, and `ir` is the same value
+/// [`last_ir`](crate::converter::HybridConverter::last_ir) returns. They are
+/// captured together so one call cannot describe another run.
 #[non_exhaustive]
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct ConvertedOutput {
@@ -245,6 +248,8 @@ pub struct ConvertedOutput {
     /// What the run that produced `markdown` did: status, page counters,
     /// page issues and per-stage timings.
     pub report: ConversionReport,
+    /// The document IR the markdown was rendered from (rung 5).
+    pub ir: ConvertedIr,
 }
 
 #[cfg(test)]
@@ -366,11 +371,13 @@ mod tests {
                 pages_done: 1,
                 ..Default::default()
             },
+            ir: ConvertedIr::default(),
         };
         let json = serde_json::to_value(&out).unwrap();
         assert_eq!(json["markdown"], "# Hi\n");
         assert_eq!(json["report"]["status"], "cancelled");
         assert_eq!(json["report"]["pages_done"], 1);
+        assert!(json["ir"]["nodes"].is_array());
         // The report is carried whole, not summarized.
         assert!(json["report"]["stage_timings"].is_array());
     }
