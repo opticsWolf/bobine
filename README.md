@@ -504,7 +504,7 @@ for unreferenced figures. Office docs additionally stage pictures into
 ## Testing
 
 ```bash
-cargo test                # 192 lib tests (ORT_DYLIB_PATH required — no dylib = abort)
+cargo test                # 263 lib tests (2 ignored; ORT_DYLIB_PATH required — no dylib = abort)
 cargo test --test test_office --test test_excel --test test_golden   # no models needed
 cargo test --features cli --test test_cli                           # CLI binary exports
 ORT_DYLIB_PATH=... cargo test --test test_converter                 # incl. full-paper AUTO run
@@ -523,11 +523,12 @@ maturin develop
 python -m unittest discover -s python/tests
 ```
 
-50 tests covering the runtime decision (a fresh interpreter keeps
+86 tests covering the runtime decision (a fresh interpreter keeps
 `onnxruntime` out of `sys.modules`), the device/precision vocabulary, the
-warm converter's reuse and release, the host's pool and routes, that
-`__init__.pyi` still describes the real object, and that the site's version
-matches `Cargo.toml`. CI runs it in the linux wheel job.
+warm converter's reuse and release, the host's pool and routes, format
+detection and `convert_bytes`, `convert_document` outputs and phase hooks,
+that `__init__.pyi` still describes the real object, and that the site's
+version matches `Cargo.toml`. CI runs it in the linux wheel job.
 
 ## Docs
 

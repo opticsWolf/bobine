@@ -104,6 +104,7 @@ src/
 ├── runtime.rs        Where ONNX Runtime comes from: bootstrap over
 │                     embroider's locator once per process, CUDA-DLL dirs,
 │                     {dylib, source, version, set_by, cuda_dirs} report
+├── hub_cache.rs      Pinned HuggingFace hub-cache fetch/cache probe
 ├── pipeline.rs       ingest_document / ingest_with_converter (warm path) /
 │                     convert_directory / progress hooks
 └── py_bindings.rs    PyO3 surface: bobine._native
@@ -598,9 +599,9 @@ SLANet-plus, POTATR) carries a pinned hub SHA next to its repo constant
 (`*_REV`), verified present via the HF API, probe and download both
 resolve the pin through embroider's shared surface (`cache_info_files`
 + `fetch_repo_file`). Current oxide pins: `office_oxide 0.1.16`,
-`pdf_oxide 0.3.78`; the shared ONNX plumbing is `embroider 0.15`
-(0.3 → 0.12 → 0.14.1 → 0.15.x in additive-only bumps: new model slots and
-APIs only, every existing call site untouched; 0.9 additionally *adopts*
+`pdf_oxide 0.3.78`; the shared ONNX plumbing is `embroider 0.17`
+(0.3 → 0.12 → 0.14.1 → 0.15.x → 0.17 in additive-only bumps: new model slots
+and APIs only, every existing call site untouched; 0.9 additionally *adopts*
 the locator and `prepare_cuda_dirs`)
 (crates.io — same crate OKFgraph's embeddings use). The one external
 binary contract is **onnxruntime itself**: `ort` 2.0-rc requires ≥1.28; a
@@ -612,19 +613,23 @@ error. Set `ORT_DYLIB_PATH` explicitly in CI/dev (e.g. the venv's
 
 Three layers:
 
-1. **Unit tests** (`#[cfg(test)]` modules, 192 lib tests): pure logic —
+1. **Unit tests** (`#[cfg(test)]` modules, 263 lib tests, 2 ignored): pure logic —
    tables parsing, splice/ws_replace, math-font/unicode classifiers,
    TexTeller preprocessing shape/range, white-border trim, LetterBox,
    IoU/NMS, config serde round-trip, Excel renderers (GFM/CSV/JSON schema),
    office splice/collect, the device/precision resolution tables and the
    runtime-report classification. No models, no files.
 2. **Integration** (`tests/`): real fixtures, no mocks —
-   `test_office` (10: generated OOXML fixtures, ordered-content + staged
+   `test_office` (12: generated OOXML fixtures, ordered-content + staged
    pictures + goldens), `test_excel` (6: typed values, csv round-trip,
    ingest siblings), `test_golden` (2: PDF corpus + figures goldens — the
    tripwire for upstream pdf_oxide changes), `test_rapid_table` (model
    load + recognize), `test_converter` (7: config, text files, error
-   paths, PDF fast paths incl. the ~2 min full-paper AUTO run).
+   paths, PDF fast paths incl. the ~2 min full-paper AUTO run), plus the
+   0.11 suites `test_source` (10), `test_convert_document` (5), `test_cli`
+   (4), `test_jats` (4), `test_phases` (3), `test_pipeline_sources` (2)
+   and `test_potatr` (1). `test_golden_models` pins Auto/Surgical output
+   (opt-in with `--ignored`).
 3. **Python bindings** (`python/tests/`, standard-library `unittest`, no
    pytest, no models): a fresh interpreter keeps `onnxruntime` out of
    `sys.modules` and still finds the library; the device/precision words,
@@ -634,7 +639,8 @@ Three layers:
    model-free conversion through `python -m bobine.serve`; that
    `__init__.pyi` still describes the real object; and the site
    badge/pyproject version guard and that the release matrix still covers
-   every Python bobine claims to support. CI runs it in the linux wheel job.
+   every Python bobine claims to support (86 tests, 1 skipped). CI runs it in
+   the linux wheel job.
 
    Run: `maturin develop` + `python -m unittest discover -s python/tests`.
 
