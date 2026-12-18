@@ -62,12 +62,12 @@ jobs:
               env.write(f"ORT_DYLIB_PATH={library}\n")
               env.write(f"LD_LIBRARY_PATH={capi}:{os.environ.get('LD_LIBRARY_PATH', '')}\n")
           PY
-      - name: Rust tests (locked)
+      - name: Rust tests (locked, with CLI feature)
         run: >
-          cargo test --locked --lib
+          cargo test --locked --features cli --lib
           --test test_office --test test_excel
           --test test_golden --test test_rapid_table
-          --test test_converter
+          --test test_converter --test test_cli
 
   # Wheel smoke builds — same three platforms as release.yml.
   # (CI proves the build; release.yml publishes it.)
