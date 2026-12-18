@@ -49,6 +49,8 @@ pub use excel::{
     CellData, CellJson, ExcelDocument, SheetData, convert_excel, excel_to_json, sheets_to_csv,
     sheets_to_markdown,
 };
+pub use export::chunks::{Chunk, ChunkOpts, to_chunks};
+pub use export::json::{from_json, from_json_str, to_json, to_json_string};
 pub use export::markdown::render_markdown;
 pub use format::InputFormat;
 pub use input_limits::MAX_INPUT_FILE_BYTES;

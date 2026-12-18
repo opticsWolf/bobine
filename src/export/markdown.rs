@@ -31,16 +31,16 @@ pub fn render_markdown(ir: &ConvertedIr) -> String {
 
 /// One page's nodes (contiguous in reading order; `page` is `None` for a
 /// non-PDF document node).
-struct PageChunk<'a> {
-    page: Option<usize>,
-    nodes: Vec<&'a Node>,
+pub(crate) struct PageChunk<'a> {
+    pub(crate) page: Option<usize>,
+    pub(crate) nodes: Vec<&'a Node>,
 }
 
-fn node_page(node: &Node) -> Option<usize> {
+pub(crate) fn node_page(node: &Node) -> Option<usize> {
     node.provenance.as_ref().map(|p| p.page)
 }
 
-fn page_chunks(nodes: &[Node]) -> Vec<PageChunk<'_>> {
+pub(crate) fn page_chunks(nodes: &[Node]) -> Vec<PageChunk<'_>> {
     let mut chunks: Vec<PageChunk<'_>> = Vec::new();
     for node in nodes {
         let page = node_page(node);
@@ -66,7 +66,7 @@ fn item_markdown(item: &Item) -> &str {
     }
 }
 
-fn render_page_chunk(chunk: &PageChunk<'_>, ir: &ConvertedIr) -> String {
+pub(crate) fn render_page_chunk(chunk: &PageChunk<'_>, ir: &ConvertedIr) -> String {
     let mut md = chunk
         .nodes
         .iter()
