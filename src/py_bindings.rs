@@ -607,18 +607,19 @@ impl PyHybridConverter {
         report_dict(py, self.inner.last_report())
     }
 
-    /// Convert one document and return its markdown with the run's report
-    /// (0.11, rung 4).
+    /// Convert one document and return the selected outputs plus the run's
+    /// report (0.11, rung 4; rung 6 adds `outputs`).
     ///
-    /// The preferred call: `{"markdown": str}` plus every key
-    /// `last_report()` returns (`status`, `pages_total`, `pages_done`,
-    /// `pages_fast`, `pages_surgical`, `pages_full_structure`, `issues`,
-    /// `stage_timings`), all for the same run — a caller records how the
-    /// document went without a second call. Stricter guards than `convert()`:
-    /// a closed converter, a missing source or one over the size limit
-    /// raises, and `work_dir` is created if missing. Same progress hooks.
-    /// Raises the way the other convert methods do.
-    #[pyo3(signature = (path, work_dir, should_continue=None, on_page=None, on_phase=None))]
+    /// `outputs` selects which keys beside the report are returned:
+    /// `"markdown"` (the default when `outputs` is None), `"ir"` (the
+    /// `bobine-ir` JSON document as a dict) and `"chunks"` (a list of chunk
+    /// dicts). The report always holds `status`, page counters, `issues` and
+    /// `stage_timings` for the same run. Passing `outputs=("markdown",)`
+    /// keeps the call cheap: JSON and chunk exporters do not run. Stricter
+    /// guards than `convert()`: a closed converter, a missing source or one
+    /// over the size limit raises, and `work_dir` is created if missing.
+    /// Same progress hooks. Raises the way the other convert methods do.
+    #[pyo3(signature = (path, work_dir, should_continue=None, on_page=None, on_phase=None, outputs=None))]
     fn convert_document<'py>(
         &mut self,
         py: Python<'py>,
@@ -627,7 +628,9 @@ impl PyHybridConverter {
         should_continue: Option<Bound<'py, PyAny>>,
         on_page: Option<Bound<'py, PyAny>>,
         on_phase: Option<Bound<'py, PyAny>>,
+        outputs: Option<Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, pyo3::types::PyDict>> {
+        let selection = parse_outputs(outputs.as_ref())?;
         let cbs = PyCallbacks {
             lint: None,
             should_continue,
@@ -643,9 +646,7 @@ impl PyHybridConverter {
                 &hooks,
             )
             .map_err(to_py_err)?;
-        let dict = report_dict(py, &out.report)?;
-        dict.set_item("markdown", &out.markdown)?;
-        Ok(dict)
+        document_dict(py, &out, &selection)
     }
 
     #[pyo3(signature = (input, work_dir, on_phase=None))]
@@ -977,6 +978,110 @@ fn to_py_err(e: crate::error::BobineError) -> PyErr {
     pyo3::exceptions::PyRuntimeError::new_err(e.to_string())
 }
 
+/// Which optional exporter outputs a Python `convert_document` call asked for.
+#[derive(Default)]
+struct OutputSelection {
+    markdown: bool,
+    ir: bool,
+    chunks: bool,
+}
+
+/// Parse the `outputs` keyword: None means `("markdown",)`; a single string
+/// or a sequence of names selects any of `markdown`, `ir`, `chunks`.
+fn parse_outputs(outputs: Option<&Bound<'_, pyo3::types::PyAny>>) -> PyResult<OutputSelection> {
+    let Some(obj) = outputs else {
+        return Ok(OutputSelection {
+            markdown: true,
+            ..Default::default()
+        });
+    };
+    let names: Vec<String> = if let Ok(name) = obj.extract::<String>() {
+        vec![name]
+    } else {
+        obj.extract().map_err(|_| {
+            pyo3::exceptions::PyValueError::new_err(
+                "outputs must be a name or sequence of names from 'markdown', 'ir', 'chunks'",
+            )
+        })?
+    };
+    let mut selection = OutputSelection::default();
+    for name in names {
+        match name.as_str() {
+            "markdown" => selection.markdown = true,
+            "ir" => selection.ir = true,
+            "chunks" => selection.chunks = true,
+            other => {
+                return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                    "unknown output '{other}'; expected 'markdown', 'ir' or 'chunks'"
+                )));
+            }
+        }
+    }
+    Ok(selection)
+}
+
+/// Convert a [`serde_json::Value`] into native Python dicts, lists and scalars.
+fn json_to_py<'py>(
+    py: Python<'py>,
+    value: &serde_json::Value,
+) -> PyResult<Bound<'py, pyo3::types::PyAny>> {
+    use pyo3::IntoPyObjectExt;
+    use serde_json::Value;
+    Ok(match value {
+        Value::Null => py.None().into_bound(py),
+        Value::Bool(flag) => flag.into_bound_py_any(py)?,
+        Value::Number(number) => {
+            if let Some(int) = number.as_i64() {
+                int.into_bound_py_any(py)?
+            } else if let Some(uint) = number.as_u64() {
+                uint.into_bound_py_any(py)?
+            } else {
+                number.as_f64().unwrap_or(0.0).into_bound_py_any(py)?
+            }
+        }
+        Value::String(text) => text.into_bound_py_any(py)?,
+        Value::Array(items) => {
+            let list = pyo3::types::PyList::empty(py);
+            for item in items {
+                list.append(json_to_py(py, item)?)?;
+            }
+            list.into_any()
+        }
+        Value::Object(map) => {
+            let dict = pyo3::types::PyDict::new(py);
+            for (key, val) in map {
+                dict.set_item(key, json_to_py(py, val)?)?;
+            }
+            dict.into_any()
+        }
+    })
+}
+
+/// Build the `convert_document` return dict: report keys always, plus the
+/// selected markdown, IR JSON document and/or chunks.
+fn document_dict<'py>(
+    py: Python<'py>,
+    out: &crate::report::ConvertedOutput,
+    selection: &OutputSelection,
+) -> PyResult<Bound<'py, pyo3::types::PyDict>> {
+    let dict = report_dict(py, &out.report)?;
+    if selection.markdown {
+        dict.set_item("markdown", &out.markdown)?;
+    }
+    if selection.ir {
+        let value = crate::export::json::to_json(&out.ir);
+        dict.set_item("ir", json_to_py(py, &value)?)?;
+    }
+    if selection.chunks {
+        let chunks =
+            crate::export::chunks::to_chunks(&out.ir, &crate::export::chunks::ChunkOpts::default());
+        let value = serde_json::to_value(&chunks)
+            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
+        dict.set_item("chunks", json_to_py(py, &value)?)?;
+    }
+    Ok(dict)
+}
+
 /// One [`ConversionReport`](crate::report::ConversionReport) as the dict
 /// `last_report()` and `convert_document()` hand out.
 ///
@@ -1171,17 +1276,20 @@ fn ingest_document<'py>(
     Ok(PyConvertedDocument { inner: doc })
 }
 
-/// One document -> `{"markdown": str}` plus the run's report (0.11, rung 4).
+/// One document -> the selected outputs plus the run's report (0.11, rung 4;
+/// rung 6 adds `outputs`).
 ///
 /// The module-level `HybridConverter.convert_document`: build a converter
 /// from `config` (default when omitted), convert `path` into `work_dir`, and
-/// hand back the markdown together with every key `last_report()` returns
-/// (`status`, `pages_total`, `pages_done`, `pages_fast`, `pages_surgical`,
-/// `pages_full_structure`, `issues`, `stage_timings`) for the same run.
-/// `cache_dir=None` resolves the standard hub cache; the same 256 MiB input
-/// limit and progress hooks as the other convert functions apply.
+/// hand back the report keys (`status`, `pages_total`, `pages_done`,
+/// `pages_fast`, `pages_surgical`, `pages_full_structure`, `issues`,
+/// `stage_timings`) beside the selected `outputs`: `"markdown"` (default
+/// when None), `"ir"` (the `bobine-ir` JSON document as a dict) and
+/// `"chunks"` (list of chunk dicts). `cache_dir=None` resolves the standard
+/// hub cache; the same 256 MiB input limit and progress hooks as the other
+/// convert functions apply.
 #[pyfunction]
-#[pyo3(signature = (path, work_dir, config=None, cache_dir=None, should_continue=None, on_page=None, on_phase=None))]
+#[pyo3(signature = (path, work_dir, config=None, cache_dir=None, should_continue=None, on_page=None, on_phase=None, outputs=None))]
 fn convert_document<'py>(
     py: Python<'py>,
     path: &str,
@@ -1191,7 +1299,9 @@ fn convert_document<'py>(
     should_continue: Option<Bound<'py, PyAny>>,
     on_page: Option<Bound<'py, PyAny>>,
     on_phase: Option<Bound<'py, PyAny>>,
+    outputs: Option<Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, pyo3::types::PyDict>> {
+    let selection = parse_outputs(outputs.as_ref())?;
     let cbs = PyCallbacks {
         lint: None,
         should_continue,
@@ -1216,9 +1326,7 @@ fn convert_document<'py>(
             &hooks,
         )
         .map_err(to_py_err)?;
-    let dict = report_dict(py, &out.report)?;
-    dict.set_item("markdown", &out.markdown)?;
-    Ok(dict)
+    document_dict(py, &out, &selection)
 }
 
 /// Offline converter-model cache status (hub-cache alignment): one report
