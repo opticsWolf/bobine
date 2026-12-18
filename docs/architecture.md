@@ -76,7 +76,14 @@ src/
 │                     Item / Provenance / BBox / PageRender; numeric ids
 │                     (JSON `#/texts/3`-style pointers on serde)
 ├── export/           Exporters over the IR: markdown.rs is the byte-exact
-│                     Markdown renderer (page join, tail, galleries, title)
+│                     Markdown renderer (page join, tail, galleries, title),
+│                     json.rs is the versioned bobine-ir envelope
+│                     (to_json/to_json_string/from_json; string node ids),
+│                     chunks.rs splits into chunks with heading_path/pages/
+│                     source (never cutting tables/code/math/paragraphs)
+├── cli.rs            Optional CLI binary (feature `cli`, clap derive;
+│                     [[bin]] name = "bobine"):
+│                     `bobine convert <input> --to md,json,chunks`
 ├── jats.rs           JATS XML → GFM: convert_jats_str + JatsDocument
 │                     (inline $…$ fused, display $$…\tag{N}$$, GFM tables,
 │                     figure ![alt](href) links, sections/back-matter;
@@ -104,9 +111,12 @@ rapid_layout | rapid_ocr | rapid_table | rapid_potatr)`; `converter → tables`,
 `converter → pdf_source | math_source | math_render`,
 `pdf_source → pdf_math_raw | math_source | input_limits`,
 `converter → excel | office_images | input_limits`; `converter → ir`
-(builds the IR alongside Markdown), `export::markdown → ir` plus the pure
-Markdown post-processing helpers in `converter`; `pipeline → excel` (workbook
-siblings); `documents/assets` sit beside the pipeline layer. No cycles.
+(builds the IR alongside Markdown), `export::{markdown,json,chunks} → ir`
+plus the pure Markdown post-processing helpers in `converter`; `src/cli.rs`
+([[bin]] `bobine`, feature `cli`) → converter + export (clap only behind
+`cli`); `pipeline →
+excel` (workbook siblings); `documents/assets` sit beside the pipeline layer.
+No cycles.
 
 ---
 
@@ -154,6 +164,8 @@ converter (String path stays source of truth)
                      embedded_math_tail, page_render }
          → ConvertedOutput::ir · HybridConverter::last_ir()
          → export::markdown::render_markdown(&ir) == returned Markdown
+         → export::json::{to_json, from_json}      (bobine-ir envelope)
+         → export::chunks::to_chunks(&ir, &opts)   (heading path/pages/source)
 ```
 
 The IR is built alongside the existing `String` conversion, never replacing
@@ -162,8 +174,49 @@ ingest pipeline return exactly what they did before. Per-page transforms that
 happen after region dispatch (structured-math splices, heading promotion, code
 fences, gallery sources) are recorded in `PageRender` entries; page joining,
 embedded-math tail and `promote_document_title` are fields on `ConvertedIr`,
-so `export::markdown::render_markdown` needs no converter state. Rung 6 adds
-JSON and chunk exporters over the same model.
+so `export::markdown::render_markdown` needs no converter state.
+
+### Exporters (0.11 rung 6)
+
+```
+ConvertedIr ──► export::markdown::render_markdown  (byte-exact Markdown)
+            ├──► export::json::to_json             {schema:"bobine-ir",version:1,ir}
+            │      from_json / from_json_str       refuses unknown schema/version
+            └──► export::chunks::to_chunks         Vec<Chunk{text,heading_path,
+                                                         pages,source}>
+                                                   blocks split on blank lines;
+                                                   never inside table/fence/$$/para;
+                                                   oversized block = own chunk
+```
+
+`export::chunks` reuses the markdown exporter's page grouping and page-render
+application, parses `Text` nodes and `PageText` blocks into atomic blocks
+(headings skipped inside fenced code and `$$` math), mirrors page separators,
+the embedded-math tail and title promotion, and verifies in tests that the
+concatenated chunk text preserves every non-whitespace character of
+`render_markdown(ir)` in order. `ChunkOpts { max_chars: 2000,
+split_on_headings: true }` has `with_*` setters.
+
+Python exposes the exporters through an opt-in keyword on both
+`HybridConverter.convert_document` and module-level `bobine.convert_document`:
+`outputs=None` means `("markdown",)` (no serialization cost); `"ir"` adds the
+JSON envelope as a dict and `"chunks"` adds chunk dicts. The report keys are
+always present.
+
+The optional CLI (`cargo install bobine --features cli`) is
+`src/cli.rs` behind `required-features = ["cli"]`; clap is an optional
+dependency and is not compiled by the default build or the Python wheel:
+
+```
+bobine convert <input> [--to md,json,chunks] [-o <out_dir>] [--config <file>]
+  HybridConverter::convert_document + hf_hub::resolve_cache_dir()
+  writes <stem>.md · <stem>.json · <stem>.chunks.jsonl (one chunk per line)
+  stderr: bobine: status=… pages=… issues=…
+  exit 0 for success/partial_success, non-zero on error
+```
+
+`--config` loads a flat `ConverterConfig` JSON or TOML file (by extension,
+else either is tried) and validates it.
 
 ### `convert()` dispatch
 

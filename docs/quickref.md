@@ -88,16 +88,15 @@ let out = conv.convert_document(
 println!("{:?} {} pages", out.report.status, out.report.pages_done);
 ```
 
-## Document IR (0.11)
+## Document IR and exporters (0.11)
 
-Each conversion also builds a `bobine::ConvertedIr` in Rust (no Python API
-change in this rung): `ConvertedOutput::ir` carries it with the markdown and
-report, and `HybridConverter::last_ir()` returns the last run's IR. Nodes are
-`Item::PageText` per page/document on the fast, surgical, JATS and non-PDF
-routes, or typed `Text` / `Caption` / `Table` / `Formula` / `Picture` nodes
-with page + PDF-point bbox provenance on the full-structure route. `NodeId`s
-are numeric in Rust and `#/texts/3`-style string pointers in JSON; the whole
-IR serializes and deserializes with `serde_json`.
+Each conversion also builds a `bobine::ConvertedIr`: `ConvertedOutput::ir`
+carries it with the markdown and report, and `HybridConverter::last_ir()`
+returns the last run's IR. Nodes are `Item::PageText` per page/document on the
+fast, surgical, JATS and non-PDF routes, or typed `Text` / `Caption` /
+`Table` / `Formula` / `Picture` nodes with page + PDF-point bbox provenance
+on the full-structure route. `NodeId`s are numeric in Rust and
+`#/texts/3`-style string pointers in JSON.
 
 ```rust
 use bobine::{ConverterConfig, HybridConverter, ProgressHooks, render_markdown};
@@ -108,27 +107,64 @@ let out = conv.convert_document(
     std::path::Path::new("/tmp/out"),
     &ProgressHooks::default(),
 )?;
-// Out.ir is the document; the renderer reproduces `out.markdown` byte for byte.
+// out.ir is the document; the renderer reproduces `out.markdown` byte for byte.
 assert_eq!(render_markdown(&out.ir), out.markdown);
 ```
 
-`export::markdown::render_markdown` also owns the document-level render steps
-(page join `"\n\n---\n\n"`, embedded-math tail, galleries, both heading/title
-promotion passes and per-page math splices), so the IR — not a hidden string —
-is what future JSON/chunk exporters will read.
+`export::markdown::render_markdown` owns the document-level render steps (page
+join `"\n\n---\n\n"`, embedded-math tail, galleries, both heading/title
+promotion passes and per-page math splices). Three exporters read the same IR:
+
+- **JSON:** `export::json::to_json(&ir)` / `to_json_string(&ir, pretty)` ->
+  `{"schema": "bobine-ir", "version": 1, "ir": {...}}` (string node ids);
+  `from_json(&Value)` / `from_json_str(&str)` round-trip and reject unknown
+  schema/version. Full shape and example in
+  [ir_json.md](https://github.com/opticsWolf/bobine/blob/main/docs/ir_json.md).
+- **Chunks:** `export::chunks::to_chunks(&ir, &opts)` -> `Vec<Chunk>` with
+  `text`, `heading_path`, `pages` (provenance, or the block's page for
+  `PageText`) and `source` (`NodeId`s). `ChunkOpts::default()` has
+  `max_chars = 2000` (soft target) and `split_on_headings = true`, with
+  `with_*` setters. ATX headings in `Text` nodes and parsed `PageText` blocks
+  build the path (headings in fenced code and `$$` math are ignored); tables,
+  code fences, `$$` math and single paragraphs are never split, and an
+  oversized block becomes its own chunk. Chunk text preserves every
+  non-whitespace character of `render_markdown(ir)` in order.
+- **CLI:** `cargo install bobine --features cli` builds the optional
+  `bobine` binary:
+
+```bash
+bobine convert paper.pdf --to md,json,chunks -o out/ [--config config.toml]
+```
+
+  `--to` accepts `md`, `json`, `chunks` (comma-separated, default `md`);
+  outputs are `<stem>.md`, `<stem>.json`, `<stem>.chunks.jsonl` (one chunk per
+  line). `--config` reads a JSON or TOML `ConverterConfig`. The binary uses
+  the standard hub cache, prints `bobine: status=… pages=… issues=…` to
+  stderr, and exits 0 on `success`/`partial_success`, non-zero on error.
+  Clap is compiled only with the `cli` feature.
+
+Python `convert_document` (method and module function) takes
+`outputs=("markdown",)` by default; pass `outputs=("markdown", "ir",
+"chunks")` to add `"ir"` (the JSON envelope as a dict) and `"chunks"` (list
+of chunk dicts). Only requested exporters run.
+
+```python
+out = conv.convert_document("paper.pdf", "/tmp/out", outputs=("ir", "chunks"))
+print(out["ir"]["schema"], out["chunks"][0]["heading_path"])
+```
 
 ## Public API (`import bobine`)
 
 | Symbol | Purpose |
 |---|---|
 | `HybridConverter(config, cache_dir)` | Direct converter: `convert()`, `convert_pdf()`, `convert_document()`, `recognize_formula()`, `ingest_document()`, `describe()`, `close()` |
-| `HybridConverter.convert_document(path, work_dir, ...)` | Markdown **and** the run's report in one call: `{"markdown"} + last_report()`'s keys (`status`, `pages_*`, `issues`, `stage_timings`). The preferred convert call (0.11) |
+| `HybridConverter.convert_document(path, work_dir, ..., outputs=None)` | Report **and** selected outputs in one call: report keys (`status`, `pages_*`, `issues`, `stage_timings`) plus `"markdown"` (default), `"ir"` (bobine-ir JSON dict), `"chunks"` (chunk dicts). The preferred convert call (0.11) |
 | `HybridConverter.ingest_document(path, out, on_page=, should_continue=, on_phase=)` | Full pipeline on a converter you hold: sessions stay warm across files (0.9) |
 | `HybridConverter.close()` / `with` | Release the ONNX sessions; a closed converter refuses work until you build a new one |
 | `HybridConverter.convert_office(path)` | Office → markdown (associated fn, no staging; `convert()` stages) |
 | `HybridConverter.math_source_report()` | Source counts and warnings from the latest PDF conversion |
 | `convert_to_markdown(path, config, work_dir, cache_dir)` | Raw markdown string, one-shot |
-| `convert_document(path, work_dir, config?, cache_dir?, ...)` | One-shot markdown + report dict — the same keys `HybridConverter.convert_document()` returns (0.11) |
+| `convert_document(path, work_dir, config?, cache_dir?, ..., outputs=None)` | One-shot report + selected outputs dict — the same keys `HybridConverter.convert_document()` returns (0.11) |
 | `convert_excel(path)` | Workbook → `ExcelDocument`: `.markdown`, `.sheet_names`, `.csv_by_sheet`, `.json` |
 | `convert_jats(path, work_dir, config?)` | JATS `.xml`/`.jats` → `JatsDocument` (no models, no ORT; see below) |
 | `HybridConverter.convert_jats(path, work_dir)` | Same, as a converter method |

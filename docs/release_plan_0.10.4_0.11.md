@@ -298,6 +298,23 @@ helpers 1–2. `convert_pdf_source` 16, `fs_region_dispatch` 11 and
 `route_page_inner` 11 hold; `merge_structured_math` 7 → 1 and `route_page`
 4 → 3. New-code functions stay far below 12.
 
+After rung 6 (2026-12-18): no existing function's complexity rose; the top 30
+above 12 is unchanged (`tex` 59, `extract_embedded_math_sources` 25,
+`split_section_prefix` 19, `math_boxes_from_chars` 18,
+`structured_math_for_page` 17, `interleave_images` 16, `convert_pdf_source`
+16, `fs_region_dispatch` 11, `route_page_inner` 11). New exporter functions
+are all at 6 or below: `export::chunks::Parser.feed` 6,
+`ChunkBuilder.push` 6, `Parser.feed_normal` 6, `to_chunks` 6,
+`apply_title_promotion` 5, `collect_blocks` 5, `parse_atx_heading` 5,
+`collect_group` 4, `export::json::check_envelope` 3,
+`push_node_blocks` 3, `Parser.flush` 3, `from_json`/`to_json` 1–2,
+`render_page_chunk` 2, and the rest 1–2. Python binding additions are under
+12 too: `json_to_py` 11, `parse_outputs` 7, `document_dict` 4, module
+`convert_document` 3, method `convert_document` 1. The CLI binary
+(`src/cli.rs`, `[[bin]] name = "bobine"`) is also small: `convert` 7,
+`main` 4, `load_config` 4, `parse_either_config` 3, `chunks_jsonl` 2 and
+`write_file` 1. `cargo fmt` clean.
+
 Re-run after each rung:
 
 ```bash

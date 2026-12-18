@@ -2,22 +2,71 @@
 
 ## [Unreleased]
 
-The 0.11 ladder's first five rungs. Rung 1 (below, "Breaking changes /
-migration") is the one-time breaking cleanup: the flattened config (JSON/TOML)
-form still parses exactly as before. Rung 2 ("Added" / "Behaviour changes") is
-additive — no existing public item changed shape or meaning. Rung 3 splits the
-two page functions into named stages and reports their wall-clock time: new
-types and one new report field, no output change. Rung 4 adds the
-result-returning entry point (markdown and report from one call) without
-routing anything differently, plus an opt-in per-document timeout (off by
-default). Rung 5 builds a document IR alongside every conversion, projects it
-back to Markdown through `export::markdown::render_markdown`, and exposes it
-on `ConvertedOutput::ir` and `last_ir()`; no Python API changes in this rung.
-Goldens stay byte-identical; the behaviour changes are in *which* files route
-to which parser, and each one is listed.
+The 0.11 ladder's six rungs, the 0.11.0 feature cut. Rung 1 (below,
+"Breaking changes / migration") is the one-time breaking cleanup: the
+flattened config (JSON/TOML) form still parses exactly as before. Rung 2
+("Added" / "Behaviour changes") is additive — no existing public item
+changed shape or meaning. Rung 3 splits the two page functions into named
+stages and reports their wall-clock time: new types and one new report
+field, no output change. Rung 4 adds the result-returning entry point
+(markdown and report from one call) without routing anything differently,
+plus an opt-in per-document timeout (off by default). Rung 5 builds a
+document IR alongside every conversion and projects it back to Markdown
+through `export::markdown::render_markdown`, exposed on `ConvertedOutput::ir`
+and `last_ir()`. Rung 6 adds the JSON and chunk exporters over the IR, an
+optional `cli` feature with a `bobine convert` binary (clap is not compiled
+by default or in the Python wheel), and `outputs=` on Python
+`convert_document`. Goldens stay byte-identical; the behaviour changes are
+in *which* files route to which parser, and each one is listed.
 
 ### Added
 
+- **Exporters (rung 6): `src/export/json.rs`, `src/export/chunks.rs`.**
+  - `export::json::to_json(&ConvertedIr) -> serde_json::Value` and
+    `to_json_string(ir, pretty)` emit a versioned envelope
+    `{"schema": "bobine-ir", "version": 1, "ir": {...}}` with the rung-5
+    `#/kind/n` string node ids; `from_json(&Value)` / `from_json_str(&str)`
+    parse it back and refuse an unknown schema or version with a clear
+    error. Shape and example: `docs/ir_json.md`. Re-exported at the crate
+    root as `to_json`, `to_json_string`, `from_json`, `from_json_str`.
+  - `export::chunks::to_chunks(&ConvertedIr, &ChunkOpts) -> Vec<Chunk>`
+    returns retrieval-sized Markdown chunks (`#[non_exhaustive] Chunk {
+    text, heading_path, pages, source }`, `Serialize`/`Deserialize`) with
+    `ChunkOpts { max_chars (default 2000), split_on_headings (default true) }`
+    and `with_*` setters. Heading paths come from Markdown ATX headings in
+    typed `Text` nodes and parsed `PageText` blocks (headings inside fenced
+    code and `$$` display math are ignored); `pages` come from provenance
+    (the block's page for `PageText`), `source` from contributing `NodeId`s.
+    Tables, fenced code blocks, `$$` math blocks and paragraphs are never
+    split (an oversized single block becomes its own chunk), and the
+    concatenated chunk text preserves every non-whitespace character of
+    `render_markdown(ir)` in order, including page separators, embedded-math
+    tail, page-render additions and promoted titles. Re-exported as
+    `to_chunks`, `Chunk`, `ChunkOpts`.
+  - Python: both `HybridConverter.convert_document` and
+    `bobine.convert_document` gained `outputs=None` (a sequence of
+    `"markdown"`, `"ir"`, `"chunks"`); `None` means `("markdown",)` and
+    keeps the default call cheap — the JSON/chunk exporters only run when
+    requested. `"ir"` is the `bobine-ir` document as a dict, `"chunks"` a
+    list of chunk dicts. Stubs updated in `python/bobine/__init__.pyi`.
+  - Optional `cli` feature and `[[bin]] name = "bobine"` (`required-features
+    = ["cli"]`, only optional dependency `clap` with derive):
+    `bobine convert <input> [--to md,json,chunks] [-o <out_dir>]
+    [--config <file.json|toml>]`. It uses `HybridConverter::convert_document`
+    with the standard hub cache, writes `<stem>.md`, `<stem>.json` and
+    `<stem>.chunks.jsonl` (one chunk per line), prints
+    `bobine: status=… pages=… issues=…` to stderr, and exits zero on
+    `success`/`partial_success` and non-zero on error (`--help` documents
+    every flag and the exit rule). The default build and the wheel do not
+    compile clap.
+  - Tests: `tests/common/mod.rs::assert_ir_consistency` now also asserts
+    `from_json(to_json(ir)) == ir`, that re-rendering the parsed IR equals
+    the converted Markdown, and chunk content preservation on every fixture
+    (including the ignored model goldens); unit tests for the JSON envelope
+    and chunk rules; `tests/test_cli.rs` (gated on feature `cli`) runs the
+    built binary on a text fixture and a fast-path PDF; new
+    `python/tests/test_export.py`; CI's Rust test job passes `--features cli`
+    and runs `test_cli`.
 - **Document IR skeleton (rung 5): `src/ir.rs`, `src/export/markdown.rs`.**
   Every conversion now also builds a `ConvertedIr` (a reading-order list of
   `Node { id, item, provenance }` plus document-level render data), re-exported

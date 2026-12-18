@@ -418,8 +418,7 @@ provenance. Rust callers read it from `ConvertedOutput::ir` or
 projects it back to the exact Markdown that `convert*` returns (including page
 joins, galleries, embedded-math tail and title promotion). `NodeId`s serialize
 as per-kind pointers such as `#/texts/3`, `#/tables/0`; the IR round-trips
-through `serde_json`. This rung adds the skeleton only — Python APIs are
-unchanged until rung 6's exporters.
+through `serde_json`.
 
 ```rust
 use bobine::{ConverterConfig, HybridConverter, ProgressHooks, render_markdown};
@@ -432,6 +431,57 @@ let out = conv.convert_document(
 )?;
 assert_eq!(render_markdown(&out.ir), out.markdown);
 ```
+
+## Exporters (0.11)
+
+Three projections of the same IR ship in `bobine::export` (also re-exported
+at the crate root):
+
+- **Markdown** — `export::markdown::render_markdown(&ir)` stays the byte-exact
+  renderer used by every conversion.
+- **JSON** — `export::json::to_json(&ir)` / `to_json_string(&ir, pretty)`
+  emit a versioned `bobine-ir` envelope (`schema`, `version`, `ir`) with the
+  `#/kind/n` ids; `from_json(&Value)` / `from_json_str(&str)` round-trip it
+  and refuse an unknown schema or version. See
+  [`docs/ir_json.md`](docs/ir_json.md) for the shape and an example.
+- **Chunks** — `export::chunks::to_chunks(&ir, &ChunkOpts::default())`
+  returns Markdown chunks (`Chunk { text, heading_path, pages, source }`)
+  with ATX heading paths from `Text` nodes and parsed `PageText` blocks
+  (ignoring headings inside code fences and `$$` math), provenance pages,
+  and contributing `NodeId`s. `ChunkOpts` has `max_chars` (soft target,
+  default 2000) and `split_on_headings` (default true), with `with_*`
+  setters. Tables, fenced code, `$$` math and single paragraphs are never
+  split; oversized blocks become their own chunk; the concatenated chunk
+  text preserves every non-whitespace character of the rendered Markdown in
+  order.
+
+Python: `convert_document(..., outputs=...)` (method or module function)
+selects `"markdown"` (the default when `outputs` is None, keeping the
+markdown-only call cheap), `"ir"` (the JSON envelope as a dict) and
+`"chunks"` (list of chunk dicts):
+
+```python
+out = bobine.convert_document("paper.pdf", "/tmp/out",
+                              outputs=("markdown", "ir", "chunks"))
+print(out["ir"]["schema"], len(out["chunks"]))
+```
+
+### CLI (optional `cli` feature)
+
+```bash
+cargo install bobine --features cli
+bobine convert paper.pdf --to md,json,chunks -o out/ [--config config.toml]
+```
+
+`--to` takes a comma-separated subset of `md`, `json`, `chunks` (default
+`md`) and writes `<stem>.md`, `<stem>.json` and `<stem>.chunks.jsonl` (one
+chunk JSON object per line) into `-o/--out-dir`. `--config` accepts a
+`ConverterConfig` JSON or TOML file (format chosen by extension, else either
+is tried). It uses `HybridConverter::convert_document` and the standard hub
+cache dir, prints `bobine: status=… pages=… issues=…` to stderr, and exits
+non-zero on error and zero on `success` or `partial_success` (documented in
+`--help`). The `cli` feature is the only place `clap` (derive) is compiled;
+the default crate build and the Python wheel never pull it in.
 
 ## Output contract
 
@@ -449,6 +499,7 @@ for unreferenced figures. Office docs additionally stage pictures into
 ```bash
 cargo test                # 192 lib tests (ORT_DYLIB_PATH required — no dylib = abort)
 cargo test --test test_office --test test_excel --test test_golden   # no models needed
+cargo test --features cli --test test_cli                           # CLI binary exports
 ORT_DYLIB_PATH=... cargo test --test test_converter                 # incl. full-paper AUTO run
 maturin develop && python -c "import bobine"   # bindings smoke test
 ```
@@ -475,6 +526,7 @@ matches `Cargo.toml`. CI runs it in the linux wheel job.
 
 - [**Quick reference**](https://github.com/opticsWolf/bobine/blob/main/docs/quickref.md) — install, API, config, common tasks
 - [**Architecture**](https://github.com/opticsWolf/bobine/blob/main/docs/architecture.md) — modules, data flow, coordinate spaces, model acquisition
+- [**IR JSON schema**](https://github.com/opticsWolf/bobine/blob/main/docs/ir_json.md) — `bobine-ir` envelope, fields and example
 - [**Benchmarks & test results**](https://github.com/opticsWolf/bobine/blob/main/docs/benchmarks.md) - full CPU vs CUDA tables, TexTeller fp32/fp16/q8/int8 speed and parity, OCR batching analysis, environment setup
 - [**Proposal: figures/tables/layout**](https://github.com/opticsWolf/bobine/blob/main/docs/proposal_media_tables.md) — plan for reading-order image placement and structured table extraction
 - [**Proposal: JATS/MathML formulas**](https://github.com/opticsWolf/bobine/blob/main/docs/proposal_jats_mml.md) — `mml_to_tex` in Rust, JATS input adapter, OCR sanitizer + benchmark, okfgraph/gossamer phases
