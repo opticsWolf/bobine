@@ -11,7 +11,7 @@
 
 use std::path::Path;
 
-use image::{DynamicImage, GenericImageView};
+use image::DynamicImage;
 use ndarray::Array4;
 use ort::{inputs, session::Session};
 use tracing::info;
@@ -86,9 +86,9 @@ pub fn match_cells(cell_xyxy: &[[f32; 4]], det_xyxy: &[[f32; 4]]) -> Vec<Vec<usi
             if one_minus_iou >= 1.0 - MIN_IOU {
                 continue;
             }
-            if best.map_or(true, |(_, bi, bd)| {
-                one_minus_iou < bi || (one_minus_iou == bi && dist < bd)
-            }) {
+            if best
+                .is_none_or(|(_, bi, bd)| one_minus_iou < bi || (one_minus_iou == bi && dist < bd))
+            {
                 best = Some((j, one_minus_iou, dist));
             }
         }
@@ -115,40 +115,40 @@ pub fn build_html(structures: &[String], matched: &[Vec<usize>], ocr_texts: &[St
             out.push_str("<td>");
         }
 
-        if let Some(idxs) = matched.get(td_index) {
-            if !idxs.is_empty() {
-                let b_with = idxs.len() > 1 && ocr_texts[idxs[0]].contains("<b>");
-                if b_with {
-                    out.push_str("<b>");
-                }
-                let last = idxs.len() - 1;
-                for (i, di) in idxs.iter().enumerate() {
-                    let mut content = ocr_texts[*di].clone();
-                    if idxs.len() > 1 {
-                        if content.is_empty() {
-                            continue;
-                        }
-                        if content.starts_with(' ') {
-                            content = content[1..].to_string();
-                        }
-                        if content.contains("<b>") {
-                            content = content[3..].to_string();
-                        }
-                        if content.ends_with("</b>") {
-                            content = content[..content.len() - 4].to_string();
-                        }
-                        if content.is_empty() {
-                            continue;
-                        }
-                        if i != last && !content.ends_with(' ') {
-                            content.push(' ');
-                        }
+        if let Some(idxs) = matched.get(td_index)
+            && !idxs.is_empty()
+        {
+            let b_with = idxs.len() > 1 && ocr_texts[idxs[0]].contains("<b>");
+            if b_with {
+                out.push_str("<b>");
+            }
+            let last = idxs.len() - 1;
+            for (i, di) in idxs.iter().enumerate() {
+                let mut content = ocr_texts[*di].clone();
+                if idxs.len() > 1 {
+                    if content.is_empty() {
+                        continue;
                     }
-                    out.push_str(&content);
+                    if content.starts_with(' ') {
+                        content = content[1..].to_string();
+                    }
+                    if content.contains("<b>") {
+                        content = content[3..].to_string();
+                    }
+                    if content.ends_with("</b>") {
+                        content = content[..content.len() - 4].to_string();
+                    }
+                    if content.is_empty() {
+                        continue;
+                    }
+                    if i != last && !content.ends_with(' ') {
+                        content.push(' ');
+                    }
                 }
-                if b_with {
-                    out.push_str("</b>");
-                }
+                out.push_str(&content);
+            }
+            if b_with {
+                out.push_str("</b>");
             }
         }
 
@@ -291,7 +291,7 @@ impl RapidTable {
             .map_err(|e| BobineError::Ort(format!("table bboxes: {e}")))?;
 
         let ps = probs.shape();
-        let vocab = *ps.last().expect("probs rank");
+        let _vocab = *ps.last().expect("probs rank");
         let seq_len = ps[ps.len() - 2];
         let bs = probs.view();
         let bb = bboxes.view();

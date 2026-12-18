@@ -95,7 +95,7 @@ fn parse_list(v: &str) -> Option<Vec<String>> {
     Some(
         t[1..t.len() - 1]
             .split(',')
-            .map(|s| unquote(s))
+            .map(unquote)
             .filter(|s| !s.is_empty())
             .collect(),
     )
@@ -279,7 +279,7 @@ pub fn wrap_thoughts(
         }
         format!(
             "thought_{slug}_{ts}_{}",
-            uuid::Uuid::new_v4().simple().to_string()[..6].to_string()
+            &uuid::Uuid::new_v4().simple().to_string()[..6]
         )
     });
 

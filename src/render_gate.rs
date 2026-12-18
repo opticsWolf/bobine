@@ -187,10 +187,12 @@ mod tests {
     #[test]
     fn stats_report_line() {
         assert!(RenderGateStats::default().report_line().is_none());
-        let mut s = RenderGateStats::default();
-        s.pages_checked = 10;
-        s.pages_fired = 2;
-        s.math_spans_suppressed = 7;
+        let s = RenderGateStats {
+            pages_checked: 10,
+            pages_fired: 2,
+            math_spans_suppressed: 7,
+            ..Default::default()
+        };
         let line = s.report_line().unwrap();
         assert!(line.contains("checked=10"));
         assert!(line.contains("fired=2"));

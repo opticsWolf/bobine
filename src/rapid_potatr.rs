@@ -474,15 +474,14 @@ fn extract_text_from_spans(spans: &[PotatrObject], join_with_space: bool) -> Str
         if s1.block_num != s2.block_num || s1.line_num != s2.line_num {
             let mut line_text = line_span_texts.join(join_char);
             line_text = line_text.trim().to_string();
-            if !line_text.is_empty()
+            if !join_with_space
+                && !line_text.is_empty()
                 && !line_text.ends_with(' ')
                 && !(line_text.len() > 1
                     && line_text.ends_with('-')
                     && !line_text[..line_text.len() - 1].ends_with(' '))
             {
-                if !join_with_space {
-                    line_text.push(' ');
-                }
+                line_text.push(' ');
             }
             line_texts.push(line_text);
             line_span_texts = vec![s2.text.trim().to_string()];
@@ -703,11 +702,11 @@ fn nms(
                     }
                 }
             };
-            if let Some(m) = metric {
-                if m >= threshold {
-                    suppressed[o2] = true;
-                    break;
-                }
+            if let Some(m) = metric
+                && m >= threshold
+            {
+                suppressed[o2] = true;
+                break;
             }
         }
     }
@@ -990,10 +989,9 @@ fn header_supercell_tree(supercells: &mut Vec<PotatrObject>) {
                 && s.bbox == hs.bbox
                 && s.row_numbers == hs.row_numbers
                 && s.column_numbers == hs.column_numbers
-        }) {
-            if !remove.contains(&pos) {
-                remove.push(pos);
-            }
+        }) && !remove.contains(&pos)
+        {
+            remove.push(pos);
         }
     }
     remove.sort_unstable();
@@ -1102,7 +1100,6 @@ fn refine_table_structures(mut structs: TableStructures) -> TableStructures {
     supercells.append(&mut subheaders);
     supercells = align_supercells(&supercells, &structs.rows, &structs.columns);
     supercells = nms_supercells(&supercells);
-    let mut supercells = supercells;
     header_supercell_tree(&mut supercells);
     structs.supercells = supercells;
     structs.headers = headers;
@@ -1163,9 +1160,12 @@ fn table_structure_to_cells(
                 header = header && sub.header;
             }
         }
-        if sc_rect.is_some() && !cell_rows.is_empty() && !cell_cols.is_empty() {
+        if let Some(sc_rect) = sc_rect
+            && !cell_rows.is_empty()
+            && !cell_cols.is_empty()
+        {
             cells.push(PotatrCell {
-                bbox: sc_rect.unwrap(),
+                bbox: sc_rect,
                 column_nums: cell_cols.into_iter().collect(),
                 row_nums: cell_rows.into_iter().collect(),
                 header,

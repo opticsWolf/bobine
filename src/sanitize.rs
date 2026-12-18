@@ -41,14 +41,11 @@ pub struct SanitizeOutcome {
 pub fn sanitize_latex(raw: &str) -> Option<SanitizeOutcome> {
     let cmds_fixed = split_cmds(raw);
     let (fenced, fences_closed) = fix_unclosed_fences(&cmds_fixed);
-    match separate_consecutive_scripts(&fenced) {
-        Some((latex, scripts_split)) => Some(SanitizeOutcome {
-            latex,
-            fences_closed,
-            scripts_split,
-        }),
-        None => None,
-    }
+    separate_consecutive_scripts(&fenced).map(|(latex, scripts_split)| SanitizeOutcome {
+        latex,
+        fences_closed,
+        scripts_split,
+    })
 }
 
 /// LaTeX command inventory for [`split_cmds`].

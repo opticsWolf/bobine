@@ -8,6 +8,8 @@
 
 use std::path::PathBuf;
 
+mod common;
+
 fn fixture(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests")
@@ -29,7 +31,11 @@ fn convert_office(name: &str, work_name: &str) -> String {
     std::fs::create_dir_all(&work).expect("work dir");
     let cfg = bobine::ConverterConfig::default();
     let mut conv = bobine::HybridConverter::new(cfg, &work.join("cache"));
-    conv.convert(&fixture(name), &work).expect("office convert")
+    let out = conv
+        .convert_document(&fixture(name), &work, &bobine::ProgressHooks::default())
+        .expect("office convert");
+    common::assert_ir_consistency(&out.ir, &out.markdown);
+    out.markdown
 }
 
 /// Assert every needle appears in `md`, in order.
@@ -142,6 +148,7 @@ fn docx_pictures_stage_into_work_dir() {
     let md = conv
         .convert(&fixture("basic.docx"), &work)
         .expect("convert");
+    common::assert_ir_consistency(conv.last_ir(), &md);
     // Relationship-id link rewritten to the staged file.
     assert!(!md.contains("(rId"), "rId link remains:\n{md}");
     assert!(md.contains("assets/office/img_"), "staged link:\n{md}");
@@ -167,29 +174,29 @@ fn docx_pictures_stage_into_work_dir() {
 fn xlsx_pictures_land_in_gallery() {
     // xlsx drawings drop out of markdown; package-level staging appends them
     // to the workbook output gallery.
-    for (name, work_name) in [("types.xlsx", "xlsx_img")] {
-        let work = work_dir(work_name);
-        let _ = std::fs::remove_dir_all(&work);
-        std::fs::create_dir_all(&work).expect("work dir");
-        let cfg = bobine::ConverterConfig::default();
-        let mut conv = bobine::HybridConverter::new(cfg, &work.join("cache"));
-        let md = conv.convert(&fixture(name), &work).expect("convert");
-        assert!(md.contains("assets/office/img_"), "{name} gallery:\n{md}");
-        let staged: Vec<_> = std::fs::read_dir(work.join("assets").join("office"))
-            .expect("office asset dir")
-            .collect::<Result<_, _>>()
-            .expect("read dir");
-        assert_eq!(staged.len(), 1, "{name} staged count");
-        // Staged bytes are the generator's PNG (PNG magic + 16×16).
-        let bytes = std::fs::read(staged[0].path()).expect("read staged");
-        assert_eq!(
-            &bytes[..8],
-            &[137, 80, 78, 71, 13, 10, 26, 10],
-            "{name} png magic"
-        );
-        let img = image::load_from_memory(&bytes).expect("staged decodes");
-        assert_eq!((img.width(), img.height()), (16, 16), "{name} dims");
-    }
+    let (name, work_name) = ("types.xlsx", "xlsx_img");
+    let work = work_dir(work_name);
+    let _ = std::fs::remove_dir_all(&work);
+    std::fs::create_dir_all(&work).expect("work dir");
+    let cfg = bobine::ConverterConfig::default();
+    let mut conv = bobine::HybridConverter::new(cfg, &work.join("cache"));
+    let md = conv.convert(&fixture(name), &work).expect("convert");
+    common::assert_ir_consistency(conv.last_ir(), &md);
+    assert!(md.contains("assets/office/img_"), "{name} gallery:\n{md}");
+    let staged: Vec<_> = std::fs::read_dir(work.join("assets").join("office"))
+        .expect("office asset dir")
+        .collect::<Result<_, _>>()
+        .expect("read dir");
+    assert_eq!(staged.len(), 1, "{name} staged count");
+    // Staged bytes are the generator's PNG (PNG magic + 16×16).
+    let bytes = std::fs::read(staged[0].path()).expect("read staged");
+    assert_eq!(
+        &bytes[..8],
+        &[137, 80, 78, 71, 13, 10, 26, 10],
+        "{name} png magic"
+    );
+    let img = image::load_from_memory(&bytes).expect("staged decodes");
+    assert_eq!((img.width(), img.height()), (16, 16), "{name} dims");
 }
 
 #[test]
@@ -202,6 +209,7 @@ fn pptx_picture_stays_with_its_slide() {
     let md = conv
         .convert(&fixture("deck.pptx"), &work)
         .expect("convert pptx");
+    common::assert_ir_consistency(conv.last_ir(), &md);
 
     let slide_start = md
         .find("## Bullets and picture")
@@ -229,6 +237,7 @@ fn office_images_respect_extract_images_off() {
     let md = conv
         .convert(&fixture("basic.docx"), &work)
         .expect("convert");
+    common::assert_ir_consistency(conv.last_ir(), &md);
     // extract_images=false: bobine stages nothing and rewrites nothing —
     // no staged-asset links, no asset dir. (office_oxide<=0.1.10 left a raw
     // `(rId…)` link here; >=0.1.11 drops the unresolvable link and keeps

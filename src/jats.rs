@@ -123,7 +123,7 @@ fn prose_guard(s: &str) -> String {
 
 /// Hard-error policy: unbalanced `$` after fusion is corrupt math.
 fn check_dollars(seg: &str, what: &str) -> Result<()> {
-    if seg.matches('$').count() % 2 != 0 {
+    if !seg.matches('$').count().is_multiple_of(2) {
         return Err(BobineError::Jats(format!(
             "unbalanced `$` in {what}: {seg:.120}"
         )));
@@ -335,18 +335,18 @@ fn alt_text(label: &str, caption: &str) -> String {
     let mut last_open: Option<usize> = None;
     for (i, c) in alt.char_indices() {
         if c == '$' && prev != '\\' {
-            if depth % 2 == 0 {
+            if depth.is_multiple_of(2) {
                 last_open = Some(i);
             }
             depth += 1;
         }
         prev = c;
     }
-    if depth % 2 == 1 {
-        if let Some(i) = last_open {
-            alt.truncate(i);
-            alt = alt.trim_end().to_string();
-        }
+    if !depth.is_multiple_of(2)
+        && let Some(i) = last_open
+    {
+        alt.truncate(i);
+        alt = alt.trim_end().to_string();
     }
     alt
 }
@@ -449,10 +449,7 @@ fn table_block<'a, 'input>(tw: Node<'a, 'input>, ctx: &mut JatsCtx) -> Vec<Strin
 /// Replace display placeholders with inline `$…$` (for table cells etc.).
 fn inline_displays(s: &str, ctx: &JatsCtx) -> String {
     let mut out = s.to_string();
-    loop {
-        let Some(start) = out.find('\u{e000}') else {
-            break;
-        };
+    while let Some(start) = out.find('\u{e000}') {
         let rest = &out[start + '\u{e000}'.len_utf8()..];
         let Some(end_rel) = rest.find('\u{e001}') else {
             break;
@@ -572,7 +569,7 @@ fn blocks_in<'a, 'input>(
 /// roxmltree rejects documents with a DTD; JATS files always carry one
 /// (`<!DOCTYPE article PUBLIC ...>`). Strip the declaration (quote- and
 /// bracket-aware) before parsing. No internal subset is evaluated.
-fn strip_doctype(xml: &str) -> String {
+pub(crate) fn strip_doctype(xml: &str) -> String {
     let Some(start) = xml.find("<!DOCTYPE") else {
         return xml.to_string();
     };
@@ -659,20 +656,19 @@ pub fn convert_jats_str(xml: &str) -> Result<JatsOutput> {
     let mut out: Vec<String> = Vec::new();
     out.push(format!("# {title}\n"));
 
-    if let Some(am) = article_meta {
-        if let Some(abs) = am
+    if let Some(am) = article_meta
+        && let Some(abs) = am
             .children()
             .find(|c| c.is_element() && local(*c) == "abstract")
+    {
+        out.push("## Abstract\n".to_string());
+        for p in abs
+            .children()
+            .filter(|n| n.is_element() && local(*n) == "p")
         {
-            out.push("## Abstract\n".to_string());
-            for p in abs
-                .children()
-                .filter(|n| n.is_element() && local(*n) == "p")
-            {
-                let txt = rich_text(p, &mut ctx);
-                if !txt.trim().is_empty() {
-                    flush_para(&txt, &mut out, &ctx)?;
-                }
+            let txt = rich_text(p, &mut ctx);
+            if !txt.trim().is_empty() {
+                flush_para(&txt, &mut out, &ctx)?;
             }
         }
     }

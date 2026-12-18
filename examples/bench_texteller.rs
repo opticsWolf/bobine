@@ -72,7 +72,7 @@ struct Args {
 
 impl Args {
     fn parse() -> Result<Self, String> {
-        let mut args: Vec<String> = std::env::args().skip(1).collect();
+        let args: Vec<String> = std::env::args().skip(1).collect();
         let mut variants = Vec::new();
         let mut all = false;
         let mut reps = 3usize;
@@ -285,6 +285,7 @@ struct Manifest {
 #[derive(Deserialize, Clone)]
 struct ManifestItem {
     id: String,
+    #[allow(dead_code)] // Present in the eval manifest; not needed to run the benchmark.
     paper: String,
     tex: String,
     png: String,

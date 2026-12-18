@@ -189,7 +189,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ((r.y1 - r.y0) * scale) as u32,
         )
         .to_image();
-        let crop_rgb = image::DynamicImage::ImageRgba8(crop.clone());
+        let _crop_rgb = image::DynamicImage::ImageRgba8(crop.clone());
         if [
             "equation",
             "display_formula",

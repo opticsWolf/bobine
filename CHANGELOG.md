@@ -1,5 +1,334 @@
 # Changelog — bobine
 
+## 0.11.0 — 2026-12-18
+
+The 0.11.0 feature release: a cleaner configuration surface, coarse phase
+progress, content-first format detection, per-stage timings, a result-returning
+conversion entry point with an optional per-document timeout, a document IR
+with Markdown / JSON / chunk exporters, and an optional `bobine convert` CLI.
+The one-time breaking cleanup is the `#[non_exhaustive]` configuration and hook
+structs plus their builders (below, "Breaking changes / migration"); the
+flattened JSON/TOML config wire format still parses exactly as before. Goldens
+stay byte-identical; the behaviour changes are in *which* files route to which
+parser, and each one is listed. Implementation history and per-step
+verification live in `docs/release_plan_0.10.4_0.11.md`.
+
+### Added
+
+- **Exporters: `src/export/json.rs`, `src/export/chunks.rs`.**
+  - `export::json::to_json(&ConvertedIr) -> serde_json::Value` and
+    `to_json_string(ir, pretty)` emit a versioned envelope
+    `{"schema": "bobine-ir", "version": 1, "ir": {...}}` with the
+    `#/kind/n` string node ids; `from_json(&Value)` / `from_json_str(&str)`
+    parse it back and refuse an unknown schema or version with a clear
+    error. Shape and example: `docs/ir_json.md`. Re-exported at the crate
+    root as `to_json`, `to_json_string`, `from_json`, `from_json_str`.
+  - `export::chunks::to_chunks(&ConvertedIr, &ChunkOpts) -> Vec<Chunk>`
+    returns retrieval-sized Markdown chunks (`#[non_exhaustive] Chunk {
+    text, heading_path, pages, source }`, `Serialize`/`Deserialize`) with
+    `ChunkOpts { max_chars (default 2000), split_on_headings (default true) }`
+    and `with_*` setters. Heading paths come from Markdown ATX headings in
+    typed `Text` nodes and parsed `PageText` blocks (headings inside fenced
+    code and `$$` display math are ignored); `pages` come from provenance
+    (the block's page for `PageText`), `source` from contributing `NodeId`s.
+    Tables, fenced code blocks, `$$` math blocks and paragraphs are never
+    split (an oversized single block becomes its own chunk), and the
+    concatenated chunk text preserves every non-whitespace character of
+    `render_markdown(ir)` in order, including page separators, embedded-math
+    tail, page-render additions and promoted titles. Re-exported as
+    `to_chunks`, `Chunk`, `ChunkOpts`.
+  - Python: both `HybridConverter.convert_document` and
+    `bobine.convert_document` gained `outputs=None` (a sequence of
+    `"markdown"`, `"ir"`, `"chunks"`); `None` means `("markdown",)` and
+    keeps the default call cheap — the JSON/chunk exporters only run when
+    requested. `"ir"` is the `bobine-ir` document as a dict, `"chunks"` a
+    list of chunk dicts. Stubs updated in `python/bobine/__init__.pyi`.
+  - Optional `cli` feature and `[[bin]] name = "bobine"` (`required-features
+    = ["cli"]`, only optional dependency `clap` with derive):
+    `bobine convert <input> [--to md,json,chunks] [-o <out_dir>]
+    [--config <file.json|toml>]`. It uses `HybridConverter::convert_document`
+    with the standard hub cache, writes `<stem>.md`, `<stem>.json` and
+    `<stem>.chunks.jsonl` (one chunk per line), prints
+    `bobine: status=… pages=… issues=…` to stderr, and exits zero on
+    `success`/`partial_success` and non-zero on error (`--help` documents
+    every flag and the exit rule). The default build and the wheel do not
+    compile clap.
+  - Tests: `tests/common/mod.rs::assert_ir_consistency` now also asserts
+    `from_json(to_json(ir)) == ir`, that re-rendering the parsed IR equals
+    the converted Markdown, and chunk content preservation on every fixture
+    (including the ignored model goldens); unit tests for the JSON envelope
+    and chunk rules; `tests/test_cli.rs` (gated on feature `cli`) runs the
+    built binary on a text fixture and a fast-path PDF; new
+    `python/tests/test_export.py`; CI's Rust test job passes `--features cli`
+    and runs `test_cli`.
+- **Document IR: `src/ir.rs`, `src/export/markdown.rs`.**
+  Every conversion now also builds a `ConvertedIr` (a reading-order list of
+  `Node { id, item, provenance }` plus document-level render data), re-exported
+  from the crate root with `ConvertedIr`, `Node`, `NodeId`, `Item`,
+  `Provenance`, `BBox`, `MathSplice` and `PageRender` — all `#[non_exhaustive]`
+  and `Debug, Clone, PartialEq, Serialize, Deserialize`. `NodeId` is numeric
+  in Rust and serializes as a per-kind JSON pointer (`#/texts/3`,
+  `#/tables/0`, `#/formulas/1`, `#/pictures/2`, …) that deserializes back.
+  `Item` is `PageText`, `Text`, `Caption`, `Table`, `Formula` (with cheap
+  `latex` when the fragment is a standalone display block) and `Picture`
+  (with `src` when readable from the emitted link). The fast PDF path, the
+  surgical path, the attached-JATS early return, and every non-PDF route
+  (Office, JATS, text, `convert_bytes`) emit one `Item::PageText` per page or
+  per document; the full-structure path emits typed nodes from region dispatch
+  (`fs_region_dispatch`, `fs_assemble`, `PageWork`), one node per rendered
+  region block with page + bbox provenance in PDF points (top-left origin).
+  The new
+  `export::markdown::render_markdown(&ConvertedIr) -> String` (also re-exported
+  as `bobine::render_markdown`) reproduces the returned Markdown byte for byte,
+  including `"\n\n---\n\n"` page joins, the embedded-math tail, structured-math
+  splices, heading promotion, code fences, image galleries and
+  `promote_document_title`. `ConvertedOutput` gains `pub ir: ConvertedIr`, and
+  `HybridConverter::last_ir(&self) -> &ConvertedIr` returns the last run's IR
+  alongside `last_report()`, reset on every run. **The String path stays the
+  source of truth and `convert*` return values are unchanged; Python's
+  conversion return values are unchanged.** Tests assert side-by-side that
+  `render_markdown(&output.ir) == output.markdown` and that the IR survives a
+  JSON round-trip (with string `#/kind/n` ids) inside the existing fast,
+  figure, model, office, JATS and text tests (`tests/common/mod.rs`), with
+  unit tests for `NodeId` (de)serialization and every `Item` renderer.
+- **`HybridConverter::convert_document(path, work_dir, hooks)` →
+  `ConvertedOutput`.** One call returns both halves of a conversion:
+  `ConvertedOutput { markdown, report }` (`#[non_exhaustive]`, `Clone`,
+  `Serialize`), where `markdown` is what `convert_to_markdown_with` produces
+  for the same source and `report` is the same `ConversionReport`
+  `last_report()` returns afterwards. It is the canonical entry point — the
+  pipeline guards (open converter, existing source inside the size limit,
+  `work_dir` created), one `InputFormat::detect`, one dispatch —
+  and `convert_to_markdown_with` is now a thin wrapper that maps the
+  markdown out, so its behaviour and errors are unchanged. `convert`,
+  `convert_bytes`, `convert_text`, `convert_pdf` and `convert_pdf_with`
+  keep exactly the guards they had (the size check only, no `ensure_open`,
+  no `create_dir_all`); their docs now point at `convert_document` as the
+  preferred call. Python: `HybridConverter.convert_document(path, work_dir,
+  should_continue=None, on_page=None, on_phase=None) -> dict` and the
+  one-shot `bobine.convert_document(path, work_dir, config=None,
+  cache_dir=None, ...) -> dict`, whose dict is `{"markdown": str}` plus every
+  key of `last_report()` — `status`, `pages_total`, `pages_done`,
+  `pages_fast`, `pages_surgical`, `pages_full_structure`, `issues`,
+  `stage_timings`. Both are documented in the stub, and the report dict is
+  built by one shared helper so those keys cannot drift.
+- **Tests:** `tests/test_convert_document.rs` (text and JATS files agree with
+  `convert_to_markdown_with` and with `last_report()`; a missing path and a
+  closed converter error; a cancelled fast-path PDF returns its first page
+  with `status == "cancelled"`) and `python/tests/test_convert_document.py`
+  (method and module function, keys, markdown equal to `convert()` /
+  `convert_to_markdown`, cancellation).
+- **`InputFormat` and format detection.** `bobine::InputFormat`
+  (`Pdf`, `Docx`, `Xlsx`, `Pptx`, `Doc`, `Xls`, `Ppt`, `Jats`, `Text`) with
+  `as_str()`, `is_office()`, `is_spreadsheet()` and the two entry points
+  `InputFormat::detect(path)` and `InputFormat::detect_bytes(name, bytes)`.
+  Detection reads at most the first 8 KiB and decides content first, extension
+  as the tie-breaker: a file that opens with `%PDF-` is a PDF; a ZIP container
+  is `.docx`/`.xlsx`/`.pptx` by extension; an OLE2 compound file is
+  `.doc`/`.xls`/`.ppt`; `.xml`/`.jats` is JATS when the root element is
+  `<article>` (DOCTYPE-bearing publisher files included — the same declaration
+  stripping the JATS parser does); everything else is text unless it is binary,
+  which is refused with `BobineError::UnsupportedFormat`. The type is
+  `#[non_exhaustive]` and serializes as snake_case. **Unknown text keeps
+  converting**: `.rs`, `.csv`, `.json`, `.html` and files with no extension
+  stay `Text`. One decision now drives `convert`, `convert_to_markdown_with`,
+  the shared ingest pipeline, `is_supported`, the Excel sheet siblings, the
+  ingest page count and the Office picture staging; the private `Route` /
+  `route_for` / `ext_of` helpers are gone.
+- **`HybridConverter::convert_bytes(name, bytes, work_dir, hooks)`.** In-memory
+  input for the routes whose backend already takes bytes: `Jats` (parsed with
+  `convert_jats_str`, markdown staged into `work_dir` as the path route does,
+  `name` supplying the `<stem>.md`) and `Text` (UTF-8). Every other format
+  returns `UnsupportedFormat("... from bytes is not supported yet; pass a
+  path")` — PDF bytes wait until `pdf_oxide` can open from memory. Same 256 MiB
+  input limit and the same `Source` / `Assemble` phase pairs as the file
+  routes.
+- **Python: `bobine.detect_format(path) -> str`** (the snake_case name) and
+  **`HybridConverter.convert_bytes(name, data, work_dir, on_phase=None) -> str`**,
+  both documented in `python/bobine/__init__.pyi`.
+- **Tests:** `tests/test_source.rs` pins one case per signature (PDF, ZIP+docx,
+  OLE2+doc, JATS article, non-article XML, plain text, `.rs`, no extension),
+  binary under `.txt`, a PDF under `.txt`, a ZIP under `.txt`, a truncated
+  `.pdf`, `detect_bytes` agreeing with `detect` on every fixture, and the
+  `convert_bytes` routes; `python/tests/test_source.py` covers the bindings.
+- **Per-stage timings in `ConversionReport`.** `bobine::Stage`
+  (`prepare`, `gate`, `structured_math`, `layout`, `table_prepass`,
+  `region_dispatch`, `assemble`, `surgical_text_layer`,
+  `surgical_formula_boxes`, `surgical_crops`, `surgical_recognize`,
+  `surgical_splice`) with `as_str()`, `bobine::StageTiming`
+  (`stage` / `seconds` / `calls`), and the new
+  `ConversionReport::stage_timings: Vec<StageTiming>`: the per-run wall-clock
+  total of every page stage that ran, one entry per stage, in first-run order,
+  summed over pages. Both types are `#[non_exhaustive]` and serialize as
+  snake_case; the field is additive because the report already was. Empty on a
+  run that reaches no page stage (fast path, text, an attached JATS document).
+  Python's `last_report()` gains `"stage_timings"`: a list of
+  `{"stage", "seconds", "calls"}`. **The split is internal — output is
+  unchanged**: `full_structure_page_markdown` and `surgical_page_markdown` keep
+  their signatures and now call the named stages in the order the single body
+  ran them, so every fixture's Markdown stays byte-identical.
+- **`RuntimeOpts::document_timeout_secs: Option<f64>`.** A wall-clock
+  budget for one PDF run, in seconds, with `None` (the default) meaning no
+  limit; Python spells it `ConverterConfig(document_timeout_secs=...)`, a
+  keyword appended last so positional callers keep working. When the budget
+  has passed, the run stops at the next **page boundary** exactly as a
+  `should_continue` cancellation does and ends as `RunStatus::PartialSuccess`
+  with one new issue kind, `IssueKind::Timeout` (`"timeout"`, serde and
+  `as_str()` the same, doc: "the document timeout stopped the run before this
+  page"). Cancellation by the caller's hook still wins and still reports
+  `Cancelled`. `validate()` and the Python constructor refuse `0`, negative
+  values, `nan` and `inf`. Two caveats, both documented on the field: the
+  budget is checked only between pages, so a single slow page (a model decode,
+  an OCR pass) can overrun it, and non-PDF formats — office documents, JATS,
+  text, bytes — convert in one step and are not interrupted at all. With the
+  option unset nothing changes: same output, byte for byte.
+
+### Behaviour changes
+
+- **A PDF under a wrong extension now converts as a PDF.** Detection goes by
+  content: `paper.txt` (or a PDF with no extension) whose bytes open with
+  `%PDF-` takes the PDF path. A text file that merely mentions `%PDF-` stays
+  text. Before, such a PDF was read as
+  text (`paper.txt`) or refused as binary. The extension still names PDFs whose
+  magic is missing, so a truncated `.pdf` goes to the PDF backend and reports
+  its own parse error instead of turning into Markdown.
+- **A non-`<article>` `.xml`/`.jats` now converts as text.** Before,
+  `convert()` routed every `.xml`/`.jats` file to the JATS parser, which
+  refused a config file or feed with `Err(Jats("not a JATS article"))`. Now the
+  root element decides: `<article>` is JATS, anything else falls through to the
+  text rule and converts as its own UTF-8 text (so a stray `config.xml` in an
+  ingest folder becomes a Markdown document instead of an error). Folder ingest
+  keeps skipping non-article XML — `is_supported` is unchanged in meaning
+  there.
+- **ZIP and OLE2 containers are named by their extension.** A ZIP is
+  `.docx`/`.xlsx`/`.pptx` and an OLE2 file is `.doc`/`.xls`/`.ppt`; any other
+  extension is `UnsupportedFormat` (a zip does not get opened to guess, and no
+  zip dependency was added). Before, e.g. docx bytes named `.doc` (or `.ppt`)
+  went to `office_oxide`, which sniffs content. Correctly named files are
+  unaffected.
+- **`is_supported(path)` needs a readable file.** It stays "true for every
+  format with a parser, and for text only when the extension is in
+  `TEXT_EXTS`", but detection failure (missing path, oversized, binary,
+  unreadable) now answers `false` for *every* extension — before, `a.pdf`
+  returned `true` from the extension alone. Folder ingest only ever asks about
+  files it listed, so it sees no difference; a caller using `is_supported` as a
+  pure extension check should use `SUPPORTED_EXTENSIONS` / `TEXT_EXTS`.
+- **DOCTYPE-bearing JATS articles are now seen by folder ingest.** Real
+  publisher files carry `<!DOCTYPE article PUBLIC ...>`, which `roxmltree`
+  rejects; the 0.10.4 `<article>` sniff did not strip it, so a corpus of
+  publisher JATS `.xml` files was still skipped by `collect_sources`. Detection
+  uses the parser's own declaration stripping, so those files are ingested
+  (they already converted fine through `convert()`).
+
+### Breaking changes / migration
+
+- **Config groups are `#[non_exhaustive]`.** `ConverterConfig` and every
+  `*Opts` group (`RoutingOpts`, `ProviderOpts`, `RuntimeOpts`, `RenderOpts`,
+  `ModelOpts`, `RenderHealthOpts`, `TextOpts`, `MathOpts`) can no longer be
+  built with a struct literal from another crate — `..Default::default()`
+  included. Each type has a consuming `with_<field>` setter per public field
+  (plus `with_routing`, `with_providers`, `with_render`, `with_health`,
+  `with_runtime`, `with_models`, `with_text`, `with_math` on
+  `ConverterConfig`). Every field stays `pub`, so reading and mutating
+  (`cfg.render.extract_images = false;`) works as before, and the defaults are
+  unchanged.
+
+  Before:
+
+  ```rust
+  let config = ConverterConfig {
+      routing: RoutingOpts {
+          routing_mode: RoutingMode::Surgical,
+          ..Default::default()
+      },
+      render: RenderOpts {
+          extract_images: false,
+          ..Default::default()
+      },
+      ..Default::default()
+  };
+  ```
+
+  After:
+
+  ```rust
+  let config = ConverterConfig::default()
+      .with_routing(RoutingOpts::default().with_routing_mode(RoutingMode::Surgical))
+      .with_render(RenderOpts::default().with_extract_images(false));
+
+  // Shortcuts for the most used knobs (`render.extract_images`,
+  // `routing.routing_mode`, `routing.use_onnx`):
+  let config = ConverterConfig::default()
+      .with_routing_mode(RoutingMode::Surgical)
+      .with_extract_images(false);
+  ```
+
+- **`ConvertedDocument` is `#[non_exhaustive]`.** It is a result type built
+  inside the crate; read the fields, do not construct it.
+
+- **`ProgressHooks` is `#[non_exhaustive]` and gains a third hook,
+  `on_phase`.** The two existing fields keep their names and types. Build with
+  `ProgressHooks::new()` / `ProgressHooks::default()` and the setters:
+
+  Before:
+
+  ```rust
+  let hooks = ProgressHooks {
+      should_continue: Box::new(|| true),
+      on_page: Box::new(|i, n| eprintln!("{}/{}", i + 1, n)),
+  };
+  ```
+
+  After:
+
+  ```rust
+  let hooks = ProgressHooks::default()
+      .with_should_continue(|| true)
+      .with_on_page(|i, n| eprintln!("{}/{}", i + 1, n));
+  ```
+
+- **New: coarse phase progress (Rust and Python).** `bobine::Phase`
+  (`LoadModels`, `Source`, `Pages`, `Assemble`) and `bobine::PhaseEvent`
+  (`Started`, `Completed`) are new public, `#[non_exhaustive]` enums with
+  `as_str()` and snake_case serde names. `on_phase` gets a `Started` /
+  `Completed` pair per phase, and no `Completed` for a phase that errored; the
+  `Phase` docs state the exact contract per route (the PDF route also emits
+  `LoadModels`, lazily, only when the run actually loads a model — the fast
+  path, `RoutingMode::Never` and a warm converter therefore emit none).
+
+  Rust:
+
+  ```rust
+  let hooks = ProgressHooks::default().with_on_phase(|phase, event| {
+      eprintln!("{} {}", phase.as_str(), event.as_str());
+  });
+  let md = conv.convert_pdf_with(path, work_dir, &hooks)?;
+  ```
+
+  Python (`convert`, `convert_pdf`, `ingest_document`,
+  `convert_to_markdown`, `HybridConverter.ingest_document`):
+
+  ```python
+  md = conv.convert(
+      "paper.pdf", work_dir="/tmp/out",
+      on_phase=lambda phase, event: print(phase, event),
+  )
+  # source started / completed, pages started,
+  # load_models started / completed (first heavy page only),
+  # pages completed, assemble started / completed
+  ```
+
+- **Additive changes on already-`#[non_exhaustive]` types.** `IssueKind`
+  gains `Timeout` (`"timeout"`, used when the document timeout stops a run)
+  beside the existing `ModelFallback`, `StructuredMathUnreadable`,
+  `ImageExtraction` and `Cancelled`, and `ConversionReport` gains
+  `stage_timings: Vec<StageTiming>`. Both types were already
+  `#[non_exhaustive]` since 0.10.4, so this is not a breaking change; code
+  that matches `IssueKind` explicitly should add a `Timeout` arm, and
+  consumers can read the new report field. `PageIssue` keeps its shape and
+  `PageIssue::new` constructor. The new `Stage` and `StageTiming` types
+  are `#[non_exhaustive]` too.
+
 ## 0.10.4 — 2026-12-06
 
 Bug fixes and additive diagnostics; no breaking API change and no change to

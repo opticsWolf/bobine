@@ -177,7 +177,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let n = sorted
                 .iter()
                 .enumerate()
-                .filter(|(i, r)| prio(&r.label) != 9)
+                .filter(|(_, r)| prio(&r.label) != 9)
                 .flat_map(|(i, _)| eff[i].iter())
                 .filter(|p| {
                     let px1 = (p.x + p.w) * scale;

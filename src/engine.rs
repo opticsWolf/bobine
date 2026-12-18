@@ -6,7 +6,7 @@
 
 use std::path::{Path, PathBuf};
 
-use embroider::{SessionPolicy, cuda_available};
+use embroider::SessionPolicy;
 use tracing::info;
 
 use crate::config::{ConverterConfig, RoutingMode};
@@ -127,18 +127,6 @@ pub struct OnnxEngine {
 }
 
 impl OnnxEngine {
-    /// The resolved plan for this engine, or the policy-only view when no
-    /// ONNX pass has opened yet (probing CUDA would load the runtime just
-    /// to answer a question about a future load).
-    fn plan(&self) -> crate::config::RuntimePlan {
-        let cuda = if self.any_loaded() {
-            Some(embroider::cuda_available())
-        } else {
-            None
-        };
-        self.config.runtime_plan(cuda)
-    }
-
     /// Drop every open session (0.9, plan B4: the caller owns the
     /// lifetime). Idempotent; a later pass re-opens lazily, so this is only
     /// worth calling when the caller means it.
@@ -620,8 +608,8 @@ impl OnnxEngine {
             // HybridConverter::route_page_inner; this fast-path helper
             // intentionally ignores it.
             let md = doc
-                .to_markdown(i as usize, &Default::default())
-                .unwrap_or_else(|_| doc.extract_text(i as usize).unwrap_or_default());
+                .to_markdown(i, &Default::default())
+                .unwrap_or_else(|_| doc.extract_text(i).unwrap_or_default());
             md_pages.push(md);
         }
 

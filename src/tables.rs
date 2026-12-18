@@ -108,7 +108,7 @@ fn parse_simple_table(html: &str) -> Option<Vec<TableRow>> {
                     Some(c) if c.is_ascii_whitespace() => {
                         // attributes follow
                         attrs.push(c);
-                        while let Some(ac) = chars.next() {
+                        for ac in chars.by_ref() {
                             if ac == '>' {
                                 in_tag = false;
                                 break;
@@ -205,10 +205,8 @@ fn parse_simple_table(html: &str) -> Option<Vec<TableRow>> {
                         }
                     }
                 }
-                "br" | "br/" => {
-                    if in_cell {
-                        current_text.push(' ');
-                    }
+                "br" | "br/" if in_cell => {
+                    current_text.push(' ');
                 }
                 _ => {}
             }
@@ -232,7 +230,7 @@ fn parse_simple_table(html: &str) -> Option<Vec<TableRow>> {
 // Structured tables (pdf_oxide extract_tables_in_rect) → markdown
 // =====================================================================
 
-use crate::pdf_source::{SourceTable, SourceTableRow};
+use crate::pdf_source::SourceTable;
 
 /// Heuristic acceptance gate for text-layer grid extractions.
 ///

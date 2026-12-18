@@ -9,8 +9,11 @@ pub mod documents;
 pub mod engine;
 pub mod error;
 pub mod excel;
+pub mod export;
+pub mod format;
 pub mod hub_cache;
 pub mod input_limits;
+pub mod ir;
 pub mod jats;
 pub mod math_render;
 pub mod math_source;
@@ -19,6 +22,7 @@ pub mod office_images;
 mod pdf_math_raw;
 pub mod pdf_source;
 pub mod pipeline;
+pub mod progress;
 pub mod rapid_layout;
 pub mod rapid_ocr;
 pub mod rapid_potatr;
@@ -45,7 +49,12 @@ pub use excel::{
     CellData, CellJson, ExcelDocument, SheetData, convert_excel, excel_to_json, sheets_to_csv,
     sheets_to_markdown,
 };
+pub use export::chunks::{Chunk, ChunkOpts, to_chunks};
+pub use export::json::{from_json, from_json_str, to_json, to_json_string};
+pub use export::markdown::render_markdown;
+pub use format::InputFormat;
 pub use input_limits::MAX_INPUT_FILE_BYTES;
+pub use ir::{BBox, ConvertedIr, Item, MathSplice, Node, NodeId, PageRender, Provenance};
 pub use jats::{JatsDocument, JatsOutput, convert_jats_str};
 #[cfg(feature = "math-export")]
 pub use math_render::render_math_markup;
@@ -56,9 +65,12 @@ pub use office_images::{
 };
 pub use pdf_source::PdfDocumentSource;
 pub use pipeline::{ConvertedDocument, LintOutcome};
+pub use progress::{Phase, PhaseEvent};
 pub use rapid_table::RapidTable;
 pub use render_gate::{GateAction, RENDER_GATE_CUTOFF, RenderGateStats};
-pub use report::{ConversionReport, IssueKind, PageIssue, RunStatus};
+pub use report::{
+    ConversionReport, ConvertedOutput, IssueKind, PageIssue, RunStatus, Stage, StageTiming,
+};
 pub use sanitize::{SanitizeOutcome, sanitize_latex};
 pub use tables::html_tables_to_gfm;
 pub use tex_teller::TexTeller;

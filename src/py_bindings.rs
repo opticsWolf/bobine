@@ -9,7 +9,7 @@ use crate::config::{
 };
 use crate::converter::{HybridConverter, ProgressHooks};
 
-#[pyclass(eq, eq_int, name = "ImageMode")]
+#[pyclass(eq, eq_int, from_py_object, name = "ImageMode")]
 #[derive(Clone, PartialEq)]
 pub enum PyImageMode {
     Link,
@@ -34,7 +34,7 @@ impl From<ImageMode> for PyImageMode {
     }
 }
 
-#[pyclass(eq, eq_int, name = "RoutingMode")]
+#[pyclass(eq, eq_int, from_py_object, name = "RoutingMode")]
 #[derive(Clone, PartialEq)]
 pub enum PyRoutingMode {
     Never,
@@ -65,13 +65,13 @@ impl From<RoutingMode> for PyRoutingMode {
     }
 }
 
-#[pyclass(eq, eq_int, name = "FormulaBackend")]
+#[pyclass(eq, eq_int, from_py_object, name = "FormulaBackend")]
 #[derive(Clone, PartialEq)]
 pub enum PyFormulaBackend {
     TexTeller,
 }
 
-#[pyclass(eq, eq_int, name = "ModelPrecision")]
+#[pyclass(eq, eq_int, from_py_object, name = "ModelPrecision")]
 #[derive(Clone, PartialEq)]
 pub enum PyModelPrecision {
     Fp32,
@@ -80,14 +80,14 @@ pub enum PyModelPrecision {
 
 /// Formula-recognizer weight selection: `Fp32` (accurate, default) or
 /// `Int8` (compact memory footprint, minor typographic drift possible).
-#[pyclass(eq, eq_int, name = "ModelQuantization")]
+#[pyclass(eq, eq_int, from_py_object, name = "ModelQuantization")]
 #[derive(Clone, PartialEq)]
 pub enum PyModelQuantization {
     Fp32,
     Int8,
 }
 
-#[pyclass(eq, eq_int, name = "TableBackend")]
+#[pyclass(eq, eq_int, from_py_object, name = "TableBackend")]
 #[derive(Clone, PartialEq)]
 pub enum PyTableBackend {
     Slanet,
@@ -115,7 +115,7 @@ impl From<TableBackend> for PyTableBackend {
     }
 }
 
-#[pyclass(name = "ConverterConfig")]
+#[pyclass(from_py_object, name = "ConverterConfig")]
 #[derive(Clone)]
 pub struct PyConverterConfig {
     inner: ConverterConfig,
@@ -179,7 +179,9 @@ impl PyConverterConfig {
         validate_math = false,
         emit_provenance_comments = false,
         max_formula_attachment_bytes = 1048576usize,
+        document_timeout_secs = None,
     ))]
+    #[allow(clippy::too_many_arguments)] // Flat Python constructor mirrors ConverterConfig's fields.
     fn new(
         extract_images: bool,
         append_unreferenced_images: bool,
@@ -235,6 +237,7 @@ impl PyConverterConfig {
         validate_math: bool,
         emit_provenance_comments: bool,
         max_formula_attachment_bytes: usize,
+        document_timeout_secs: Option<f64>,
     ) -> PyResult<Self> {
         // Execution-provider selection is resolved at runtime against the
         // loaded ONNX Runtime library (ORT_DYLIB_PATH). Requesting an
@@ -259,7 +262,11 @@ impl PyConverterConfig {
                 use_onnx,
                 routing_mode: routing_mode.into(),
             },
-            runtime: crate::config::RuntimeOpts { device, precision },
+            runtime: crate::config::RuntimeOpts {
+                device,
+                precision,
+                document_timeout_secs,
+            },
             models: ModelOpts {
                 formula_backend: FormulaBackend::TexTeller,
                 model_precision: match model_precision {
@@ -368,6 +375,18 @@ impl PyConverterConfig {
     #[getter]
     fn precision(&self) -> &'static str {
         self.inner.runtime.precision.as_str()
+    }
+    /// Wall-clock budget for one PDF run, in seconds (`None` = no limit).
+    ///
+    /// A run that passes it stops at the next page boundary and reports
+    /// `"partial_success"` with one `"timeout"` issue, like a cancelled run
+    /// stops — but a caller's `should_continue` cancellation still wins and
+    /// still reports `"cancelled"`. Checked between pages only, so one slow
+    /// page can overrun it; non-PDF formats convert in one step and are not
+    /// interrupted.
+    #[getter]
+    fn document_timeout_secs(&self) -> Option<f64> {
+        self.inner.runtime.document_timeout_secs
     }
     /// The TexTeller precision the vocabulary resolves to (legacy name,
     /// kept so existing callers keep working).
@@ -572,44 +591,146 @@ impl PyHybridConverter {
         Ok(out)
     }
 
-    /// What the last conversion run did: status, page counters, issues.
+    /// What the last conversion run did: status, page counters, issues,
+    /// per-stage timings.
     ///
     /// `status` is `"success"`, `"partial_success"` or `"cancelled"`; `pages_*`
     /// are ints; `issues` is a list of `{"page", "kind", "message"}` where
     /// `kind` is `"model_fallback"`, `"structured_math_unreadable"`,
-    /// `"image_extraction"` or `"cancelled"`. A non-PDF run reports
-    /// `"success"` with zero pages.
+    /// `"image_extraction"`, `"cancelled"` or `"timeout"`; `stage_timings` is a list of
+    /// `{"stage", "seconds", "calls"}`, one entry per page stage that ran,
+    /// summed over the run and in the order the stages first ran (empty when
+    /// no stage ran: the fast path, text, an attached JATS document). A
+    /// non-PDF run reports `"success"` with zero pages.
+    ///
+    /// `convert_document()` returns these keys beside `"markdown"`.
     fn last_report<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, pyo3::types::PyDict>> {
-        let report = self.inner.last_report();
-        let out = pyo3::types::PyDict::new(py);
-        out.set_item("status", report.status.as_str())?;
-        out.set_item("pages_total", report.pages_total)?;
-        out.set_item("pages_done", report.pages_done)?;
-        out.set_item("pages_fast", report.pages_fast)?;
-        out.set_item("pages_surgical", report.pages_surgical)?;
-        out.set_item("pages_full_structure", report.pages_full_structure)?;
-        let mut issues: Vec<Bound<'py, pyo3::types::PyDict>> =
-            Vec::with_capacity(report.issues.len());
-        for issue in &report.issues {
-            let d = pyo3::types::PyDict::new(py);
-            d.set_item("page", issue.page)?;
-            d.set_item("kind", issue.kind.as_str())?;
-            d.set_item("message", &issue.message)?;
-            issues.push(d);
-        }
-        out.set_item("issues", pyo3::types::PyList::new(py, issues)?)?;
-        Ok(out)
+        report_dict(py, self.inner.last_report())
     }
 
-    fn convert(&mut self, input: &str, work_dir: &str) -> PyResult<String> {
+    /// Convert one document and return the selected outputs plus the run's
+    /// report (0.11.0; `outputs` selects the exporters).
+    ///
+    /// `outputs` selects which keys beside the report are returned:
+    /// `"markdown"` (the default when `outputs` is None), `"ir"` (the
+    /// `bobine-ir` JSON document as a dict) and `"chunks"` (a list of chunk
+    /// dicts). The report always holds `status`, page counters, `issues` and
+    /// `stage_timings` for the same run. Passing `outputs=("markdown",)`
+    /// keeps the call cheap: JSON and chunk exporters do not run. Stricter
+    /// guards than `convert()`: a closed converter, a missing source or one
+    /// over the size limit raises, and `work_dir` is created if missing.
+    /// Same progress hooks. Raises the way the other convert methods do.
+    #[pyo3(signature = (path, work_dir, should_continue=None, on_page=None, on_phase=None, outputs=None))]
+    #[allow(clippy::too_many_arguments)] // PyO3 injects `py` plus the Python-visible arguments.
+    fn convert_document<'py>(
+        &mut self,
+        py: Python<'py>,
+        path: &str,
+        work_dir: &str,
+        should_continue: Option<Bound<'py, PyAny>>,
+        on_page: Option<Bound<'py, PyAny>>,
+        on_phase: Option<Bound<'py, PyAny>>,
+        outputs: Option<Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, pyo3::types::PyDict>> {
+        let selection = parse_outputs(outputs.as_ref())?;
+        let cbs = PyCallbacks {
+            lint: None,
+            should_continue,
+            on_page,
+            on_phase,
+        };
+        let hooks = hooks_from(&cbs);
+        let out = self
+            .inner
+            .convert_document(
+                std::path::Path::new(path),
+                std::path::Path::new(work_dir),
+                &hooks,
+            )
+            .map_err(to_py_err)?;
+        document_dict(py, &out, &selection)
+    }
+
+    #[pyo3(signature = (input, work_dir, on_phase=None))]
+    fn convert<'py>(
+        &mut self,
+        py: Python<'py>,
+        input: &str,
+        work_dir: &str,
+        on_phase: Option<Bound<'py, PyAny>>,
+    ) -> PyResult<String> {
+        let _ = py;
+        let cbs = PyCallbacks {
+            lint: None,
+            should_continue: None,
+            on_page: None,
+            on_phase,
+        };
+        let hooks = hooks_from(&cbs);
         self.inner
-            .convert(std::path::Path::new(input), std::path::Path::new(work_dir))
+            .convert_with_hooks(
+                std::path::Path::new(input),
+                std::path::Path::new(work_dir),
+                &hooks,
+            )
             .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
     }
 
-    fn convert_pdf(&mut self, path: &str, work_dir: &str) -> PyResult<String> {
+    /// Convert an in-memory document (0.11.0).
+    ///
+    /// `name` is the extension hint and the `<stem>.md` name JATS stages under
+    /// `work_dir`; JATS and text convert from bytes today, every other format
+    /// raises (pass a path). Same size limit and phase events as the file
+    /// routes.
+    #[pyo3(signature = (name, data, work_dir, on_phase=None))]
+    fn convert_bytes<'py>(
+        &mut self,
+        py: Python<'py>,
+        name: &str,
+        data: &Bound<'py, pyo3::types::PyBytes>,
+        work_dir: &str,
+        on_phase: Option<Bound<'py, PyAny>>,
+    ) -> PyResult<String> {
+        let _ = py;
+        let cbs = PyCallbacks {
+            lint: None,
+            should_continue: None,
+            on_page: None,
+            on_phase,
+        };
+        let hooks = hooks_from(&cbs);
         self.inner
-            .convert_pdf(std::path::Path::new(path), std::path::Path::new(work_dir))
+            .convert_bytes(
+                name,
+                data.as_bytes(),
+                std::path::Path::new(work_dir),
+                &hooks,
+            )
+            .map_err(to_py_err)
+    }
+
+    #[pyo3(signature = (path, work_dir, on_phase=None))]
+    fn convert_pdf<'py>(
+        &mut self,
+        py: Python<'py>,
+        path: &str,
+        work_dir: &str,
+        on_phase: Option<Bound<'py, PyAny>>,
+    ) -> PyResult<String> {
+        let _ = py;
+        let cbs = PyCallbacks {
+            lint: None,
+            should_continue: None,
+            on_page: None,
+            on_phase,
+        };
+        let hooks = hooks_from(&cbs);
+        self.inner
+            .convert_pdf_with(
+                std::path::Path::new(path),
+                std::path::Path::new(work_dir),
+                &hooks,
+            )
             .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
     }
 
@@ -636,7 +757,8 @@ impl PyHybridConverter {
     /// raises PyO3's borrow error rather than corrupting state, and every
     /// caller in the stack serialises (okfgraph's lock, the host's
     /// per-settings lock).
-    #[pyo3(signature = (path, output_dir, lint_callback=None, should_continue=None, on_page=None))]
+    #[pyo3(signature = (path, output_dir, lint_callback=None, should_continue=None, on_page=None, on_phase=None))]
+    #[allow(clippy::too_many_arguments)] // PyO3 injects `py` plus the Python-visible arguments.
     fn ingest_document<'py>(
         &mut self,
         py: Python<'py>,
@@ -645,12 +767,14 @@ impl PyHybridConverter {
         lint_callback: Option<Bound<'py, PyAny>>,
         should_continue: Option<Bound<'py, PyAny>>,
         on_page: Option<Bound<'py, PyAny>>,
+        on_phase: Option<Bound<'py, PyAny>>,
     ) -> PyResult<PyConvertedDocument> {
         let _ = py;
         let cbs = PyCallbacks {
             lint: lint_callback,
             should_continue,
             on_page,
+            on_phase,
         };
         let lint = lint_from(&cbs);
         let hooks = hooks_from(&cbs);
@@ -701,15 +825,30 @@ impl PyHybridConverter {
 }
 
 #[pyfunction]
-fn convert_to_markdown(
+#[pyo3(signature = (path, config, work_dir, cache_dir, on_phase=None))]
+fn convert_to_markdown<'py>(
+    py: Python<'py>,
     path: &str,
     config: &PyConverterConfig,
     work_dir: &str,
     cache_dir: &str,
+    on_phase: Option<Bound<'py, PyAny>>,
 ) -> PyResult<String> {
+    let _ = py;
+    let cbs = PyCallbacks {
+        lint: None,
+        should_continue: None,
+        on_page: None,
+        on_phase,
+    };
+    let hooks = hooks_from(&cbs);
     let mut converter = HybridConverter::new(config.inner.clone(), std::path::Path::new(cache_dir));
     converter
-        .convert(std::path::Path::new(path), std::path::Path::new(work_dir))
+        .convert_with_hooks(
+            std::path::Path::new(path),
+            std::path::Path::new(work_dir),
+            &hooks,
+        )
         .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
 }
 
@@ -750,6 +889,19 @@ impl PyJatsDocument {
             self.inner.title, self.inner.n_formulas, self.inner.n_figures, self.inner.n_tables
         )
     }
+}
+
+/// Which parser a file gets (0.11.0).
+///
+/// The same decision `convert()` makes: content first (`%PDF-` magic, ZIP or
+/// OLE2 container, JATS `<article>` root), extension as the tie-breaker. The
+/// snake_case names are `pdf`, `docx`, `xlsx`, `pptx`, `doc`, `xls`, `ppt`,
+/// `jats`, `text`. Raises on a binary file or an unnamed container.
+#[pyfunction(name = "detect_format")]
+fn detect_format_py(path: &str) -> PyResult<String> {
+    let format =
+        crate::format::InputFormat::detect(std::path::Path::new(path)).map_err(to_py_err)?;
+    Ok(format.as_str().to_string())
 }
 
 /// JATS XML (publisher full text) -> Markdown. Formulas via MathML,
@@ -829,6 +981,153 @@ fn to_py_err(e: crate::error::BobineError) -> PyErr {
     pyo3::exceptions::PyRuntimeError::new_err(e.to_string())
 }
 
+/// Which optional exporter outputs a Python `convert_document` call asked for.
+#[derive(Default)]
+struct OutputSelection {
+    markdown: bool,
+    ir: bool,
+    chunks: bool,
+}
+
+/// Parse the `outputs` keyword: None means `("markdown",)`; a single string
+/// or a sequence of names selects any of `markdown`, `ir`, `chunks`.
+fn parse_outputs(outputs: Option<&Bound<'_, pyo3::types::PyAny>>) -> PyResult<OutputSelection> {
+    let Some(obj) = outputs else {
+        return Ok(OutputSelection {
+            markdown: true,
+            ..Default::default()
+        });
+    };
+    let names: Vec<String> = if let Ok(name) = obj.extract::<String>() {
+        vec![name]
+    } else {
+        obj.extract().map_err(|_| {
+            pyo3::exceptions::PyValueError::new_err(
+                "outputs must be a name or sequence of names from 'markdown', 'ir', 'chunks'",
+            )
+        })?
+    };
+    let mut selection = OutputSelection::default();
+    for name in names {
+        match name.as_str() {
+            "markdown" => selection.markdown = true,
+            "ir" => selection.ir = true,
+            "chunks" => selection.chunks = true,
+            other => {
+                return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                    "unknown output '{other}'; expected 'markdown', 'ir' or 'chunks'"
+                )));
+            }
+        }
+    }
+    Ok(selection)
+}
+
+/// Convert a [`serde_json::Value`] into native Python dicts, lists and scalars.
+fn json_to_py<'py>(
+    py: Python<'py>,
+    value: &serde_json::Value,
+) -> PyResult<Bound<'py, pyo3::types::PyAny>> {
+    use pyo3::IntoPyObjectExt;
+    use serde_json::Value;
+    Ok(match value {
+        Value::Null => py.None().into_bound(py),
+        Value::Bool(flag) => flag.into_bound_py_any(py)?,
+        Value::Number(number) => {
+            if let Some(int) = number.as_i64() {
+                int.into_bound_py_any(py)?
+            } else if let Some(uint) = number.as_u64() {
+                uint.into_bound_py_any(py)?
+            } else {
+                number.as_f64().unwrap_or(0.0).into_bound_py_any(py)?
+            }
+        }
+        Value::String(text) => text.into_bound_py_any(py)?,
+        Value::Array(items) => {
+            let list = pyo3::types::PyList::empty(py);
+            for item in items {
+                list.append(json_to_py(py, item)?)?;
+            }
+            list.into_any()
+        }
+        Value::Object(map) => {
+            let dict = pyo3::types::PyDict::new(py);
+            for (key, val) in map {
+                dict.set_item(key, json_to_py(py, val)?)?;
+            }
+            dict.into_any()
+        }
+    })
+}
+
+/// Build the `convert_document` return dict: report keys always, plus the
+/// selected markdown, IR JSON document and/or chunks.
+fn document_dict<'py>(
+    py: Python<'py>,
+    out: &crate::report::ConvertedOutput,
+    selection: &OutputSelection,
+) -> PyResult<Bound<'py, pyo3::types::PyDict>> {
+    let dict = report_dict(py, &out.report)?;
+    if selection.markdown {
+        dict.set_item("markdown", &out.markdown)?;
+    }
+    if selection.ir {
+        let value = crate::export::json::to_json(&out.ir);
+        dict.set_item("ir", json_to_py(py, &value)?)?;
+    }
+    if selection.chunks {
+        let chunks =
+            crate::export::chunks::to_chunks(&out.ir, &crate::export::chunks::ChunkOpts::default());
+        let value = serde_json::to_value(&chunks)
+            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
+        dict.set_item("chunks", json_to_py(py, &value)?)?;
+    }
+    Ok(dict)
+}
+
+/// One [`ConversionReport`](crate::report::ConversionReport) as the dict
+/// `last_report()` and `convert_document()` hand out.
+///
+/// Shared by both so the keys cannot drift: `status` (snake_case word),
+/// `pages_total`, `pages_done`, `pages_fast`, `pages_surgical`,
+/// `pages_full_structure`, `issues` (list of `{page, kind, message}`) and
+/// `stage_timings` (list of `{stage, seconds, calls}`).
+fn report_dict<'py>(
+    py: Python<'py>,
+    report: &crate::report::ConversionReport,
+) -> PyResult<Bound<'py, pyo3::types::PyDict>> {
+    let out = pyo3::types::PyDict::new(py);
+    out.set_item("status", report.status.as_str())?;
+    out.set_item("pages_total", report.pages_total)?;
+    out.set_item("pages_done", report.pages_done)?;
+    out.set_item("pages_fast", report.pages_fast)?;
+    out.set_item("pages_surgical", report.pages_surgical)?;
+    out.set_item("pages_full_structure", report.pages_full_structure)?;
+    let mut issues: Vec<Bound<'py, pyo3::types::PyDict>> = Vec::with_capacity(report.issues.len());
+    for issue in &report.issues {
+        let d = pyo3::types::PyDict::new(py);
+        d.set_item("page", issue.page)?;
+        d.set_item("kind", issue.kind.as_str())?;
+        d.set_item("message", &issue.message)?;
+        issues.push(d);
+    }
+    out.set_item("issues", pyo3::types::PyList::new(py, issues)?)?;
+    let mut stage_timings: Vec<Bound<'py, pyo3::types::PyDict>> =
+        Vec::with_capacity(report.stage_timings.len());
+    for timing in &report.stage_timings {
+        let d = pyo3::types::PyDict::new(py);
+        d.set_item("stage", timing.stage.as_str())?;
+        d.set_item("seconds", timing.seconds)?;
+        d.set_item("calls", timing.calls)?;
+        stage_timings.push(d);
+    }
+    out.set_item(
+        "stage_timings",
+        pyo3::types::PyList::new(py, stage_timings)?,
+    )?;
+    Ok(out)
+}
+
 // -- Excel export -----------------------------------------------------------
 
 use crate::excel::ExcelDocument;
@@ -878,6 +1177,7 @@ struct PyCallbacks<'py> {
     lint: Option<Bound<'py, PyAny>>,
     should_continue: Option<Bound<'py, PyAny>>,
     on_page: Option<Bound<'py, PyAny>>,
+    on_phase: Option<Bound<'py, PyAny>>,
 }
 
 /// The lint hook: a Python callable returning `None` or `(fixed, content)`.
@@ -905,30 +1205,38 @@ fn lint_from<'a>(cbs: &PyCallbacks<'a>) -> Option<Box<crate::pipeline::LintFn<'a
     })
 }
 
-/// The progress hooks: a per-page callback and a `should_continue` gate.
+/// The progress hooks: a per-page callback, a `should_continue` gate and the
+/// coarse phase callback, called as `on_phase(phase, event)` with the
+/// snake_case names (`"load_models"` / `"source"` / `"pages"` / `"assemble"`
+/// and `"started"` / `"completed"`).
 fn hooks_from<'a>(cbs: &PyCallbacks<'a>) -> ProgressHooks<'a> {
-    ProgressHooks {
-        should_continue: match &cbs.should_continue {
-            Some(f) => {
-                let f = f.clone();
-                Box::new(move || f.call0().and_then(|b| b.extract::<bool>()).unwrap_or(true))
-            }
-            None => Box::new(|| true),
-        },
-        on_page: match &cbs.on_page {
-            Some(f) => {
-                let f = f.clone();
-                Box::new(move |i: usize, n: usize| {
-                    let _ = f.call1((i, n));
-                })
-            }
-            None => Box::new(|_, _| {}),
-        },
+    let mut hooks = ProgressHooks::new();
+    if let Some(f) = &cbs.should_continue {
+        let f = f.clone();
+        hooks = hooks.with_should_continue(move || {
+            f.call0().and_then(|b| b.extract::<bool>()).unwrap_or(true)
+        });
     }
+    if let Some(f) = &cbs.on_page {
+        let f = f.clone();
+        hooks = hooks.with_on_page(move |i: usize, n: usize| {
+            let _ = f.call1((i, n));
+        });
+    }
+    if let Some(f) = &cbs.on_phase {
+        let f = f.clone();
+        hooks = hooks.with_on_phase(
+            move |phase: crate::progress::Phase, event: crate::progress::PhaseEvent| {
+                let _ = f.call1((phase.as_str(), event.as_str()));
+            },
+        );
+    }
+    hooks
 }
 
 #[pyfunction]
-#[pyo3(signature = (path, output_dir, config=None, lint_callback=None, should_continue=None, on_page=None, cache_dir=None))]
+#[pyo3(signature = (path, output_dir, config=None, lint_callback=None, should_continue=None, on_page=None, cache_dir=None, on_phase=None))]
+#[allow(clippy::too_many_arguments)] // PyO3 injects `py` plus the Python-visible arguments.
 fn ingest_document<'py>(
     py: Python<'py>,
     path: &str,
@@ -938,11 +1246,14 @@ fn ingest_document<'py>(
     should_continue: Option<Bound<'py, PyAny>>,
     on_page: Option<Bound<'py, PyAny>>,
     cache_dir: Option<&str>,
+    on_phase: Option<Bound<'py, PyAny>>,
 ) -> PyResult<PyConvertedDocument> {
+    let _ = py;
     let cbs = PyCallbacks {
         lint: lint_callback,
         should_continue,
         on_page,
+        on_phase,
     };
 
     let owned_lint = lint_from(&cbs);
@@ -967,6 +1278,59 @@ fn ingest_document<'py>(
     )
     .map_err(to_py_err)?;
     Ok(PyConvertedDocument { inner: doc })
+}
+
+/// One document -> the selected outputs plus the run's report (0.11.0).
+///
+/// The module-level `HybridConverter.convert_document`: build a converter
+/// from `config` (default when omitted), convert `path` into `work_dir`, and
+/// hand back the report keys (`status`, `pages_total`, `pages_done`,
+/// `pages_fast`, `pages_surgical`, `pages_full_structure`, `issues`,
+/// `stage_timings`) beside the selected `outputs`: `"markdown"` (default
+/// when None), `"ir"` (the `bobine-ir` JSON document as a dict) and
+/// `"chunks"` (list of chunk dicts). `cache_dir=None` resolves the standard
+/// hub cache; the same 256 MiB input limit and progress hooks as the other
+/// convert functions apply.
+#[pyfunction]
+#[pyo3(signature = (path, work_dir, config=None, cache_dir=None, should_continue=None, on_page=None, on_phase=None, outputs=None))]
+#[allow(clippy::too_many_arguments)] // PyO3 injects `py` plus the Python-visible arguments.
+fn convert_document<'py>(
+    py: Python<'py>,
+    path: &str,
+    work_dir: &str,
+    config: Option<&PyConverterConfig>,
+    cache_dir: Option<&str>,
+    should_continue: Option<Bound<'py, PyAny>>,
+    on_page: Option<Bound<'py, PyAny>>,
+    on_phase: Option<Bound<'py, PyAny>>,
+    outputs: Option<Bound<'py, PyAny>>,
+) -> PyResult<Bound<'py, pyo3::types::PyDict>> {
+    let selection = parse_outputs(outputs.as_ref())?;
+    let cbs = PyCallbacks {
+        lint: None,
+        should_continue,
+        on_page,
+        on_phase,
+    };
+    let hooks = hooks_from(&cbs);
+    let cfg = config.map(|c| c.inner.clone()).unwrap_or_default();
+    let default_cache;
+    let cache: &std::path::Path = match cache_dir {
+        Some(d) => std::path::Path::new(d),
+        None => {
+            default_cache = hf_hub::resolve_cache_dir();
+            default_cache.as_path()
+        }
+    };
+    let mut converter = HybridConverter::new(cfg, cache);
+    let out = converter
+        .convert_document(
+            std::path::Path::new(path),
+            std::path::Path::new(work_dir),
+            &hooks,
+        )
+        .map_err(to_py_err)?;
+    document_dict(py, &out, &selection)
 }
 
 /// Offline converter-model cache status (hub-cache alignment): one report
@@ -1028,6 +1392,7 @@ fn convert_directory(
     config: Option<&PyConverterConfig>,
     lint_callback: Option<Bound<'_, PyAny>>,
 ) -> PyResult<Vec<PyConvertedDocument>> {
+    let _ = py;
     let lint_fn = lint_callback.map(|f| {
         move |md: &str| -> crate::error::Result<LintOutcome> {
             let res = f
@@ -1083,17 +1448,17 @@ fn bootstrap_runtime_py<'py>(
 ) -> PyResult<Bound<'py, pyo3::types::PyDict>> {
     let hints = collect_hints(hints);
     let report = crate::runtime::bootstrap(&hints);
-    if report.source != "env" {
-        if let Some(dylib) = report.dylib.as_deref() {
-            let os = py.import("os")?;
-            os.getattr("environ")?.set_item("ORT_DYLIB_PATH", dylib)?;
-            // Windows: let the GPU build resolve the CUDA provider DLLs
-            // that sit beside the runtime.
-            if let Ok(add) = os.getattr("add_dll_directory") {
-                if let Some(parent) = std::path::Path::new(dylib).parent() {
-                    let _ = add.call1((parent.to_string_lossy().into_owned(),));
-                }
-            }
+    if report.source != "env"
+        && let Some(dylib) = report.dylib.as_deref()
+    {
+        let os = py.import("os")?;
+        os.getattr("environ")?.set_item("ORT_DYLIB_PATH", dylib)?;
+        // Windows: let the GPU build resolve the CUDA provider DLLs
+        // that sit beside the runtime.
+        if let Ok(add) = os.getattr("add_dll_directory")
+            && let Some(parent) = std::path::Path::new(dylib).parent()
+        {
+            let _ = add.call1((parent.to_string_lossy().into_owned(),));
         }
     }
     report_to_py(py, report)
@@ -1145,10 +1510,12 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyConverterConfig>()?;
     m.add_class::<PyHybridConverter>()?;
     m.add_function(wrap_pyfunction!(convert_to_markdown, m)?)?;
+    m.add_function(wrap_pyfunction!(convert_document, m)?)?;
     m.add_class::<PyConvertedDocument>()?;
     m.add_class::<PyExcelDocument>()?;
     m.add_function(wrap_pyfunction!(convert_excel, m)?)?;
     m.add_function(wrap_pyfunction!(convert_jats, m)?)?;
+    m.add_function(wrap_pyfunction!(detect_format_py, m)?)?;
     m.add_class::<PyJatsDocument>()?;
     m.add_function(wrap_pyfunction!(ingest_document, m)?)?;
     m.add_function(wrap_pyfunction!(convert_directory, m)?)?;

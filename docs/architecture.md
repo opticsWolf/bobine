@@ -25,7 +25,7 @@ flows, and the non-obvious invariants.
 - No RapidLaTeXOCR: TexTeller replaced it (5× faster per crop, better
   accuracy; costs ~1 GB more RAM).
 - No CUDA-version coupling: `ort` uses `load-dynamic`; point
-  `ORT_DYLIB_PATH` at any modern onnxruntime (≥1.19), CUDA included.
+  `ORT_DYLIB_PATH` at any modern onnxruntime (≥1.28), CUDA included.
 
 ---
 
@@ -35,13 +35,19 @@ flows, and the non-obvious invariants.
 src/
 ├── lib.rs            crate root, re-exports
 ├── config.rs         ConverterConfig (Routing/Runtime/Render/Model/Text/
-│                     Provider groups, #[serde(flatten)] — wire format
+│                     Provider/Health/Math groups, #[non_exhaustive] with
+│                     with_* builders, #[serde(flatten)] — wire format
 │                     unchanged), RoutingMode, FormulaBackend, ModelPrecision,
 │                     ModelQuantization, ImageMode (Link/EmbedBase64) +
 │                     RenderOpts.image_mode/max_embed_bytes/preserve_layout;
 │                     Device/Precision vocabulary + runtime_plan() (pure:
 │                     the CUDA state is an argument)
 ├── error.rs          BobineError enum
+├── format.rs         InputFormat: content-first detection (magic/ZIP/OLE2/
+│                     JATS root), the one dispatch decision
+├── report.rs         RunStatus / IssueKind / Stage / StageTiming /
+│                     ConversionReport / ConvertedOutput
+├── progress.rs       Phase / PhaseEvent progress contract
 ├── engine.rs         OnnxEngine — lazy model manager
 │                     (TexTeller/Layout/OCR/Table/POTATR slots + provider
 │                     resolution + model_status)
@@ -72,6 +78,18 @@ src/
 ├── pdf_math_raw.rs   Bounded raw-object lookup for formula /AF, /A, /Alt, /NS
 ├── math_render.rs    Optional cached KaTeX validation / markup export
 ├── input_limits.rs   Shared path and in-memory source-size checks
+├── ir.rs             Document IR (0.11.0): ConvertedIr / Node / NodeId /
+│                     Item / Provenance / BBox / PageRender; numeric ids
+│                     (JSON `#/texts/3`-style pointers on serde)
+├── export/           Exporters over the IR: markdown.rs is the byte-exact
+│                     Markdown renderer (page join, tail, galleries, title),
+│                     json.rs is the versioned bobine-ir envelope
+│                     (to_json/to_json_string/from_json; string node ids),
+│                     chunks.rs splits into chunks with heading_path/pages/
+│                     source (never cutting tables/code/math/paragraphs)
+├── cli.rs            Optional CLI binary (feature `cli`, clap derive;
+│                     [[bin]] name = "bobine"):
+│                     `bobine convert <input> --to md,json,chunks`
 ├── jats.rs           JATS XML → GFM: convert_jats_str + JatsDocument
 │                     (inline $…$ fused, display $$…\tag{N}$$, GFM tables,
 │                     figure ![alt](href) links, sections/back-matter;
@@ -86,6 +104,7 @@ src/
 ├── runtime.rs        Where ONNX Runtime comes from: bootstrap over
 │                     embroider's locator once per process, CUDA-DLL dirs,
 │                     {dylib, source, version, set_by, cuda_dirs} report
+├── hub_cache.rs      Pinned HuggingFace hub-cache fetch/cache probe
 ├── pipeline.rs       ingest_document / ingest_with_converter (warm path) /
 │                     convert_directory / progress hooks
 └── py_bindings.rs    PyO3 surface: bobine._native
@@ -98,9 +117,13 @@ Dependency direction: `pipeline → converter → engine → (tex_teller |
 rapid_layout | rapid_ocr | rapid_table | rapid_potatr)`; `converter → tables`,
 `converter → pdf_source | math_source | math_render`,
 `pdf_source → pdf_math_raw | math_source | input_limits`,
-`converter → excel | office_images | input_limits`;
-`pipeline → excel` (workbook siblings); `documents/assets` sit beside the
-pipeline layer. No cycles.
+`converter → excel | office_images | input_limits`; `converter → ir`
+(builds the IR alongside Markdown), `export::{markdown,json,chunks} → ir`
+plus the pure Markdown post-processing helpers in `converter`; `src/cli.rs`
+([[bin]] `bobine`, feature `cli`) → converter + export (clap only behind
+`cli`); `pipeline →
+excel` (workbook siblings); `documents/assets` sit beside the pipeline layer.
+No cycles.
 
 ---
 
@@ -133,16 +156,92 @@ Routing signals (mirroring the Python heuristics):
   U+1D400–1D7FF, …) above `math_char_threshold`.
 - **Scanned**: fewer than `scanned_text_threshold` chars + page has images.
 
-### `convert()` dispatch
+### IR alongside Markdown (0.11.0)
 
-| Extension | Path |
+```
+converter (String path stays source of truth)
+  ├── fast / surgical / attached-JATS / non-PDF
+  │     → one Item::PageText per page (or per document)
+  └── full-structure fs_region_dispatch / fs_assemble (PageWork)
+        → typed Text / Caption / Table / Formula / Picture nodes
+          (one per rendered region block, page + PDF-point bbox provenance)
+                    │
+                    ▼
+       ConvertedIr { nodes, page_separator, promote_title,
+                     embedded_math_tail, page_render }
+         → ConvertedOutput::ir · HybridConverter::last_ir()
+         → export::markdown::render_markdown(&ir) == returned Markdown
+         → export::json::{to_json, from_json}      (bobine-ir envelope)
+         → export::chunks::to_chunks(&ir, &opts)   (heading path/pages/source)
+```
+
+The IR is built alongside the existing `String` conversion; conversion
+return values stay the same and the Markdown stays byte-identical. Per-page transforms that
+happen after region dispatch (structured-math splices, heading promotion, code
+fences, gallery sources) are recorded in `PageRender` entries; page joining,
+embedded-math tail and `promote_document_title` are fields on `ConvertedIr`,
+so `export::markdown::render_markdown` needs no converter state.
+
+### Exporters (0.11.0)
+
+```
+ConvertedIr ──► export::markdown::render_markdown  (byte-exact Markdown)
+            ├──► export::json::to_json             {schema:"bobine-ir",version:1,ir}
+            │      from_json / from_json_str       refuses unknown schema/version
+            └──► export::chunks::to_chunks         Vec<Chunk{text,heading_path,
+                                                         pages,source}>
+                                                   blocks split on blank lines;
+                                                   never inside table/fence/$$/para;
+                                                   oversized block = own chunk
+```
+
+`export::chunks` reuses the markdown exporter's page grouping and page-render
+application, parses `Text` nodes and `PageText` blocks into atomic blocks
+(headings skipped inside fenced code and `$$` math), mirrors page separators,
+the embedded-math tail and title promotion, and verifies in tests that the
+concatenated chunk text preserves every non-whitespace character of
+`render_markdown(ir)` in order. `ChunkOpts { max_chars: 2000,
+split_on_headings: true }` has `with_*` setters.
+
+Python exposes the exporters through an opt-in keyword on both
+`HybridConverter.convert_document` and module-level `bobine.convert_document`:
+`outputs=None` means `("markdown",)` (no serialization cost); `"ir"` adds the
+JSON envelope as a dict and `"chunks"` adds chunk dicts. The report keys are
+always present.
+
+The optional CLI (`cargo install bobine --features cli`) is
+`src/cli.rs` behind `required-features = ["cli"]`; clap is an optional
+dependency and is not compiled by the default build or the Python wheel:
+
+```
+bobine convert <input> [--to md,json,chunks] [-o <out_dir>] [--config <file>]
+  HybridConverter::convert_document + hf_hub::resolve_cache_dir()
+  writes <stem>.md · <stem>.json · <stem>.chunks.jsonl (one chunk per line)
+  stderr: bobine: status=… pages=… issues=…
+  exit 0 for success/partial_success, non-zero on error
+```
+
+`--config` loads a flat `ConverterConfig` JSON or TOML file (by extension,
+else either is tried) and validates it.
+
+### `convert()` / `convert_document()` dispatch
+
+`InputFormat::detect(path)` (content first, extension as tie-breaker — see
+`src/format.rs`) is the one parser decision shared by `convert`,
+`convert_document`, `convert_to_markdown_with`, `is_supported`, the ingest
+pipeline and `convert_bytes`:
+
+| Detected `InputFormat` | Path |
 |---|---|
-| `.pdf` | `convert_pdf` |
-| `.docx .xlsx .pptx .doc .xls .ppt` | `convert_office_staged` (md + staged pictures) |
-| anything else | `convert_text`: binary sniff, then raw UTF-8 read |
+| `Pdf` (`%PDF-` magic, or a `.pdf` with missing magic) | `convert_pdf_source` (routing modes) |
+| `Docx` / `Xlsx` / `Pptx` / `Doc` / `Xls` / `Ppt` (ZIP/OLE2 named by extension, or extension fallback) | `convert_office_staged` (md + staged pictures) |
+| `Jats` (`.xml` / `.jats` with an `<article>` root) | `convert_jats_str` |
+| `Text` (everything else that is UTF-8; binary refused) | `convert_text`: binary sniff, then raw UTF-8 read |
 
-The text fallback sniffs the first 512 bytes with `binaryornot-rs`
-(content-only — the extension already had its say in the dispatch). A
+`convert_bytes(name, bytes, work_dir, hooks)` uses `InputFormat::detect_bytes`
+for in-memory JATS and text; other formats ask for a path. The text fallback
+sniffs the first 512 bytes with `binaryornot-rs` (content-only — the extension
+already had its say in the dispatch). A
 binary file under a text-ish extension fails fast with
 `UnsupportedFormat("binary file, not text: …")` instead of a raw
 "invalid UTF-8" I/O error; an empty file is text and converts to `""`.
@@ -282,9 +381,10 @@ expert override (`policy = "explicit"`):
 
 `precision` (`auto` / `fp32` / `fp16` / `int8`) maps onto
 `model_precision` / `model_quantization` and is authoritative when set;
-`q8` is refused by name (no such artifact). `describe()` reports the plan
-per pass with `policy` (`auto-cuda`, `auto-cpu`, `cpu-pinned`, `cpu`,
-`cuda`, `explicit`), and `providers = None` for an auto-CUDA slot until a
+`q8` is refused by name (no such artifact). Python's `describe()` (Rust:
+`HybridConverter::runtime_report()`) reports the plan per pass with `policy`
+(`auto-cuda`, `auto-cpu`, `cpu-pinned`, `cpu`, `cuda`, `explicit`), and
+`providers = None` for an auto-CUDA slot until a
 session lands — probing CUDA to describe a future load would load the
 runtime for nothing.
 
@@ -499,12 +599,12 @@ SLANet-plus, POTATR) carries a pinned hub SHA next to its repo constant
 (`*_REV`), verified present via the HF API, probe and download both
 resolve the pin through embroider's shared surface (`cache_info_files`
 + `fetch_repo_file`). Current oxide pins: `office_oxide 0.1.16`,
-`pdf_oxide 0.3.78`; the shared ONNX plumbing is `embroider 0.15`
-(0.3 → 0.12 → 0.14.1 → 0.15.x in additive-only bumps: new model slots and
-APIs only, every existing call site untouched; 0.9 additionally *adopts*
+`pdf_oxide 0.3.78`; the shared ONNX plumbing is `embroider 0.17`
+(0.3 → 0.12 → 0.14.1 → 0.15.x → 0.17 in additive-only bumps: new model slots
+and APIs only, every existing call site untouched; 0.9 additionally *adopts*
 the locator and `prepare_cuda_dirs`)
 (crates.io — same crate OKFgraph's embeddings use). The one external
-binary contract is **onnxruntime itself**: `ort` 2.0-rc requires ≥1.19; a
+binary contract is **onnxruntime itself**: `ort` 2.0-rc requires ≥1.28; a
 stale system DLL fails at session creation with a clear `BadVersion`
 error. Set `ORT_DYLIB_PATH` explicitly in CI/dev (e.g. the venv's
 `onnxruntime/capi/onnxruntime.dll`).
@@ -513,29 +613,34 @@ error. Set `ORT_DYLIB_PATH` explicitly in CI/dev (e.g. the venv's
 
 Three layers:
 
-1. **Unit tests** (`#[cfg(test)]` modules, 192 lib tests): pure logic —
+1. **Unit tests** (`#[cfg(test)]` modules, 263 lib tests, 2 ignored): pure logic —
    tables parsing, splice/ws_replace, math-font/unicode classifiers,
    TexTeller preprocessing shape/range, white-border trim, LetterBox,
    IoU/NMS, config serde round-trip, Excel renderers (GFM/CSV/JSON schema),
    office splice/collect, the device/precision resolution tables and the
    runtime-report classification. No models, no files.
 2. **Integration** (`tests/`): real fixtures, no mocks —
-   `test_office` (10: generated OOXML fixtures, ordered-content + staged
+   `test_office` (12: generated OOXML fixtures, ordered-content + staged
    pictures + goldens), `test_excel` (6: typed values, csv round-trip,
    ingest siblings), `test_golden` (2: PDF corpus + figures goldens — the
    tripwire for upstream pdf_oxide changes), `test_rapid_table` (model
    load + recognize), `test_converter` (7: config, text files, error
-   paths, PDF fast paths incl. the ~2 min full-paper AUTO run).
+   paths, PDF fast paths incl. the ~2 min full-paper AUTO run), plus the
+   0.11 suites `test_source` (10), `test_convert_document` (5), `test_cli`
+   (4), `test_jats` (4), `test_phases` (3), `test_pipeline_sources` (2)
+   and `test_potatr` (1). `test_golden_models` pins Auto/Surgical output
+   (opt-in with `--ignored`).
 3. **Python bindings** (`python/tests/`, standard-library `unittest`, no
    pytest, no models): a fresh interpreter keeps `onnxruntime` out of
    `sys.modules` and still finds the library; the device/precision words,
-   their resolution and `describe()`; the warm converter (`ingest_document`
+   their resolution and `describe()` / `runtime_report()`; the warm converter (`ingest_document`
    across several files, `close()`/`with`, use-after-close); the host's
    pool rules and every route against a stub converter, plus one real
    model-free conversion through `python -m bobine.serve`; that
    `__init__.pyi` still describes the real object; and the site
    badge/pyproject version guard and that the release matrix still covers
-   every Python bobine claims to support. CI runs it in the linux wheel job.
+   every Python bobine claims to support (86 tests, 1 skipped). CI runs it in
+   the linux wheel job.
 
    Run: `maturin develop` + `python -m unittest discover -s python/tests`.
 

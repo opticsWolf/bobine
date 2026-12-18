@@ -31,6 +31,7 @@ struct RefWord {
 
 #[derive(serde::Deserialize)]
 struct RefCell {
+    #[allow(dead_code)] // Present in the reference JSON; not needed for the parity assertions.
     bbox: [f32; 4],
     column_nums: Vec<usize>,
     row_nums: Vec<usize>,

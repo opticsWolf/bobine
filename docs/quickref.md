@@ -22,14 +22,13 @@ pip install "bobine[gpu]"   # onnxruntime-gpu + NVIDIA CUDA/cuDNN wheels
 
 GPU note: the `gpu` extra must include the `[cuda,cudnn]` wheels (it does —
 a bare `onnxruntime-gpu` ships no `cudnn64_9.dll` and its CUDA EP dies at
-the first Conv node, falling back silently). `import bobine` preloads the
-NVIDIA DLLs into the process so the engine's direct library load resolves
-them; verified live (pip ORT 1.30.0 + RTX 3090: scanned page OCR 28 → 883
-chars). Never install both `onnxruntime` and `onnxruntime-gpu` (same module
-name).
+the first Conv node, falling back silently). `import bobine` puts the CUDA
+and cuDNN DLL folders on `PATH` (`runtime_info()["cuda_dirs"]`), so the
+engine's direct library load resolves them. Never install both `onnxruntime`
+and `onnxruntime-gpu` (same module name).
 
 Requirements: Rust toolchain (1.88+, edition 2024), maturin ≥1.7, and a
-modern onnxruntime (≥1.19) discoverable by `ort`. Python 3.10+
+modern onnxruntime (≥1.28) discoverable by `ort`. Python 3.10+
 (prebuilt wheels for CPython 3.10–3.14 on manylinux x86_64, Windows x64
 and macOS arm64 — other platforms, arm64 Linux included, fall back to the
 sdist, which needs the Rust toolchain above):
@@ -60,18 +59,134 @@ latex = conv.recognize_formula("crop.png")     # r"\frac{1}{2}"
 md = conv.convert("notes.md", work_dir="/tmp/out")
 # binary files under text-ish extensions fail fast (UnsupportedFormat,
 # content-sniffed) instead of returning decode garbage
+
+# markdown and the run's report in one call (0.11): "markdown" beside every
+# key last_report() returns
+out = conv.convert_document("paper.pdf", work_dir="/tmp/out")
+md, status, issues = out["markdown"], out["status"], out["issues"]
+
+# one-shot, same pair
+out = bobine.convert_document("paper.pdf", "/tmp/out",
+                              cache_dir="~/.cache/bobine")
 ```
+
+Rust, same call:
+
+```rust
+use bobine::{ConverterConfig, HybridConverter, ProgressHooks};
+
+let mut conv = HybridConverter::new(ConverterConfig::default(),
+                                   std::path::Path::new("/tmp/cache"));
+let out = conv.convert_document(
+    std::path::Path::new("paper.pdf"),
+    std::path::Path::new("/tmp/out"),
+    &ProgressHooks::default(),
+)?;
+// out.markdown is what convert_to_markdown_with returns; out.report is the
+// value last_report() gives after the call.
+println!("{:?} {} pages", out.report.status, out.report.pages_done);
+```
+
+## Document IR and exporters (0.11.0)
+
+Each conversion also builds a `bobine::ConvertedIr`: `ConvertedOutput::ir`
+carries it with the markdown and report, and `HybridConverter::last_ir()`
+returns the last run's IR. Nodes are `Item::PageText` per page/document on the
+fast, surgical, JATS and non-PDF routes, or typed `Text` / `Caption` /
+`Table` / `Formula` / `Picture` nodes with page + PDF-point bbox provenance
+on the full-structure route. `NodeId`s are numeric in Rust and
+`#/texts/3`-style string pointers in JSON.
+
+```rust
+use bobine::{ConverterConfig, HybridConverter, ProgressHooks, render_markdown};
+
+let mut conv = HybridConverter::new(ConverterConfig::default(), std::path::Path::new("/tmp/cache"));
+let out = conv.convert_document(
+    std::path::Path::new("paper.pdf"),
+    std::path::Path::new("/tmp/out"),
+    &ProgressHooks::default(),
+)?;
+// out.ir is the document; the renderer reproduces `out.markdown` byte for byte.
+assert_eq!(render_markdown(&out.ir), out.markdown);
+```
+
+`export::markdown::render_markdown` owns the document-level render steps (page
+join `"\n\n---\n\n"`, embedded-math tail, galleries, both heading/title
+promotion passes and per-page math splices). Three exporters read the same IR:
+
+- **JSON:** `export::json::to_json(&ir)` / `to_json_string(&ir, pretty)` ->
+  `{"schema": "bobine-ir", "version": 1, "ir": {...}}` (string node ids);
+  `from_json(&Value)` / `from_json_str(&str)` round-trip and reject unknown
+  schema/version. Full shape and example in
+  [ir_json.md](https://github.com/opticsWolf/bobine/blob/main/docs/ir_json.md).
+- **Chunks:** `export::chunks::to_chunks(&ir, &opts)` -> `Vec<Chunk>` with
+  `text`, `heading_path`, `pages` (provenance, or the block's page for
+  `PageText`) and `source` (`NodeId`s). `ChunkOpts::default()` has
+  `max_chars = 2000` (soft target) and `split_on_headings = true`, with
+  `with_*` setters. ATX headings in `Text` nodes and parsed `PageText` blocks
+  build the path (headings in fenced code and `$$` math are ignored); tables,
+  code fences, `$$` math and single paragraphs are never split, and an
+  oversized block becomes its own chunk. Chunk text preserves every
+  non-whitespace character of `render_markdown(ir)` in order.
+- **CLI:** `cargo install bobine --features cli` builds the optional
+  `bobine` binary:
+
+```bash
+bobine convert paper.pdf --to md,json,chunks -o out/ [--config config.toml]
+```
+
+  `--to` accepts `md`, `json`, `chunks` (comma-separated, default `md`);
+  outputs are `<stem>.md`, `<stem>.json`, `<stem>.chunks.jsonl` (one chunk per
+  line). `--config` reads a JSON or TOML `ConverterConfig`. The binary uses
+  the standard hub cache, prints `bobine: status=… pages=… issues=…` to
+  stderr, and exits 0 on `success`/`partial_success`, non-zero on error.
+  Clap is compiled only with the `cli` feature.
+
+Python `convert_document` (method and module function) takes
+`outputs=("markdown",)` by default; pass `outputs=("markdown", "ir",
+"chunks")` to add `"ir"` (the JSON envelope as a dict) and `"chunks"` (list
+of chunk dicts). Only requested exporters run.
+
+```python
+out = conv.convert_document("paper.pdf", "/tmp/out", outputs=("ir", "chunks"))
+print(out["ir"]["schema"], out["chunks"][0]["heading_path"])
+```
+
+## Format detection and in-memory input (0.11.0)
+
+`InputFormat::detect(path)` / `InputFormat::detect_bytes(name, bytes)` in Rust
+(Python: `bobine.detect_format(path)`) is the one parser decision shared by
+`convert()`, `is_supported()`, the ingest pipeline and `convert_bytes()`.
+Content first — `%PDF-` magic, a ZIP or OLE2 container named by its extension,
+a JATS `<article>` root for `.xml`/`.jats` — with the extension as the
+tie-breaker; everything else is UTF-8 text unless it is binary, which raises
+`UnsupportedFormat`. A `.pdf` with missing magic stays on the PDF route so the
+backend reports its own parse error.
+
+```python
+bobine.detect_format("paper.pdf")          # "pdf"
+bobine.detect_format("feed.xml")           # "text" (root is not <article>)
+md = conv.convert_bytes("note.txt", b"hello", work_dir="/tmp/out")
+```
+
+`HybridConverter.convert_bytes(name, data, work_dir, on_phase=None)` converts
+JATS and text from memory; every other format asks for a path. The Rust form is
+`HybridConverter::convert_bytes(name, bytes, work_dir, hooks)`.
 
 ## Public API (`import bobine`)
 
 | Symbol | Purpose |
 |---|---|
-| `HybridConverter(config, cache_dir)` | Direct converter: `convert()`, `convert_pdf()`, `recognize_formula()`, `ingest_document()`, `describe()`, `close()` |
-| `HybridConverter.ingest_document(path, out, on_page=, should_continue=)` | Full pipeline on a converter you hold: sessions stay warm across files (0.9) |
+| `HybridConverter(config, cache_dir)` | Direct converter: `convert()`, `convert_pdf()`, `convert_bytes()`, `convert_document()`, `recognize_formula()`, `ingest_document()`, `describe()`, `close()` |
+| `HybridConverter.convert_document(path, work_dir, ..., outputs=None)` | Report **and** selected outputs in one call: report keys (`status`, `pages_*`, `issues`, `stage_timings`) plus `"markdown"` (default), `"ir"` (bobine-ir JSON dict), `"chunks"` (chunk dicts). The preferred convert call (0.11.0) |
+| `HybridConverter.convert_bytes(name, data, work_dir, on_phase=None)` | JATS/text from memory (0.11.0); other formats ask for a path |
+| `HybridConverter.ingest_document(path, out, on_page=, should_continue=, on_phase=)` | Full pipeline on a converter you hold: sessions stay warm across files (0.9) |
 | `HybridConverter.close()` / `with` | Release the ONNX sessions; a closed converter refuses work until you build a new one |
-| `HybridConverter.convert_office(path)` | Office → markdown (associated fn, no staging; `convert()` stages) |
+| `HybridConverter.last_report()` | Last run's report dict: status, page counters, issues and `stage_timings` (0.11.0) |
+| `HybridConverter.gate_stats()` | Render-health gate counters for the last run |
 | `HybridConverter.math_source_report()` | Source counts and warnings from the latest PDF conversion |
 | `convert_to_markdown(path, config, work_dir, cache_dir)` | Raw markdown string, one-shot |
+| `convert_document(path, work_dir, config?, cache_dir?, ..., outputs=None)` | One-shot report + selected outputs dict — the same keys `HybridConverter.convert_document()` returns (0.11.0) |
 | `convert_excel(path)` | Workbook → `ExcelDocument`: `.markdown`, `.sheet_names`, `.csv_by_sheet`, `.json` |
 | `convert_jats(path, work_dir, config?)` | JATS `.xml`/`.jats` → `JatsDocument` (no models, no ORT; see below) |
 | `HybridConverter.convert_jats(path, work_dir)` | Same, as a converter method |
@@ -82,8 +197,11 @@ md = conv.convert("notes.md", work_dir="/tmp/out")
 | `ConverterConfig` | Tuning knobs (see table below) |
 | `RoutingMode` | `Never` / `Auto` / `Surgical` / `Always` |
 | `FormulaBackend` | `TexTeller` (only backend) |
+| `TableBackend` | `Slanet` (default) / `Potatr` / `Auto` |
+| `ImageMode` | `Link` (default) / `EmbedBase64` |
 | `ModelPrecision` | `Fp32` / `Fp16` (`*_fp16.onnx`, shipped in the unified repo, 28-29/30 parity) |
 | `ModelQuantization` | `Fp32` (default) / `Int8` (formula weights) |
+| `detect_format(path)` | Parser name (`"pdf"`, `"docx"`, …, `"jats"`, `"text"`) for a path (0.11.0) |
 | `DEVICES` / `PRECISIONS` | The accepted `device` / `precision` words (tuples) |
 | `HybridConverter.describe()` | Per-pass plan: `providers`, `policy`, `precision`, `landed` |
 
@@ -179,6 +297,28 @@ bobine.DEVICES     # ('auto', 'cpu', 'cuda')
 bobine.PRECISIONS  # ('auto', 'fp32', 'fp16', 'int8')
 ```
 
+`document_timeout_secs` caps one PDF run (Python keyword, Rust
+`RuntimeOpts::with_document_timeout_secs`; `None` = no limit):
+
+```python
+cfg = bobine.ConverterConfig(document_timeout_secs=120.0)
+cfg.document_timeout_secs  # 120.0
+```
+
+```rust
+let config = ConverterConfig::default().with_runtime(
+    RuntimeOpts::default().with_document_timeout_secs(Some(120.0)),
+);
+```
+
+A run that passes the budget stops at the next page boundary — exactly as a
+`should_continue` cancellation does — and reports `partial_success` with one
+`"timeout"` issue; a caller's cancellation on the same page still wins and
+still reports `cancelled`. The check happens only between pages, so one slow
+page can overrun the budget, and office/JATS/text input (one-step converts) is
+never interrupted. `0`, negative values, `nan` and `inf` are refused with
+`ValueError`.
+
 | `device` | layout / OCR | table / POTATR | TexTeller |
 |---|---|---|---|
 | `auto` (default) | CUDA when the library registers it | CPU-pinned (measured 2-9x slower on CUDA) | base `ort_providers` |
@@ -215,8 +355,8 @@ one the session opened with, and `landed` becomes `True`.
 ## Office documents
 
 `.docx` / `.xlsx` / `.pptx` + legacy `.doc` / `.xls` / `.ppt` → markdown via
-`office_oxide` (`convert_office`, or `convert()` by extension). No models
-needed. Embedded pictures stage into `<work_dir>/assets/office/` with content-hash
+`office_oxide` (`HybridConverter::convert_office` in Rust, or `convert()` in
+either language). No models needed. Embedded pictures stage into `<work_dir>/assets/office/` with content-hash
 names and links rewrite to the staged files (unreferenced ones gallery-appended,
 like PDF figures); `ingest_document` promotes them to `okf-asset://`.
 `extract_images: false` leaves the upstream markdown untouched (no staging,
@@ -252,6 +392,7 @@ import json; data = json.loads(doc.json)  # typed values, formulas kept
 | `potatr_min_text_fill` | `0.2` | Min fraction of claimed cells carrying text (textless claims fall back to region arms) |
 | `device` | `"auto"` | Where every pass runs: `auto` (each slot's measured policy), `cpu`, or `cuda`. `cuda` overrides the table slots' measured CPU pin |
 | `precision` | `"auto"` | Weight precision: `auto`, `fp32`, `fp16`, `int8`. Maps onto `model_precision`/`model_quantization` and **is authoritative when set**; `q8` is refused by name (no such artifact) |
+| `document_timeout_secs` | `None` | Wall-clock budget for one PDF run in seconds (`None` = no limit; Rust `RuntimeOpts::with_document_timeout_secs`). Stops at the next page boundary like a `should_continue` cancellation and reports `partial_success` with a `timeout` issue; between pages only, and non-PDF input is never interrupted. `0`, negatives, `nan`, `inf` are refused |
 | `model_precision` | `Fp32` | Legacy name for the formula weights; selects `*_fp16.onnx` when `Fp16`. Use `precision` instead |
 | `model_quantization` | `Fp32` | Legacy name for the formula weights: `Fp32` (default) = reference output on CPU and CUDA; `Int8` = ~4x smaller RAM and ~1.9x faster on CPU, with occasional decode drift. Do not pair `Int8` with CUDA. Use `precision` instead |
 | `render_dpi` | `300` | Renders for scanned-page OCR / layout |
@@ -406,6 +547,16 @@ bobine.ingest_document("paper.pdf", "out/",
                        lint_callback=lambda md: (True, md.strip() + "\n"),
                        on_page=lambda i, n: print(f"page {i+1}/{n}"),
                        should_continue=lambda: not cancelled())
+
+# coarse phases (0.11): on_phase(phase, event) with the snake_case names.
+# "load_models" only fires when the run actually loads a session (the fast
+# path and a warm converter emit none); "pages" completes on cancellation
+# and no "completed" follows a failing phase.
+bobine.ingest_document("paper.pdf", "out/",
+                       on_phase=lambda phase, event: print(phase, event))
+# source started / completed, pages started,
+# load_models started / completed (first heavy page only),
+# pages completed, assemble started / completed
 ```
 
 ## Formula accuracy (measured)
@@ -470,9 +621,9 @@ probe, and — since 0.9 — the one runtime locator and CUDA-DLL preparation
 ## Testing
 
 ```bash
-cargo test                 # 192 lib (ORT_DYLIB_PATH required) + office/excel/golden suites
+cargo test                 # 263 lib (2 ignored; ORT_DYLIB_PATH required) + integration suites
 ORT_DYLIB_PATH=... cargo test --test test_converter   # incl. full-paper AUTO run
-maturin develop && python -m unittest discover -s python/tests   # 50 bindings tests (stdlib, no pytest)
+maturin develop && python -m unittest discover -s python/tests   # 86 bindings tests (stdlib, no pytest)
 ```
 
 The bindings tests cover what only an interpreter can show: a fresh

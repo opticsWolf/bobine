@@ -12,21 +12,38 @@ use tracing::{info, warn};
 use crate::config::{ConverterConfig, ImageMode, RoutingMode, TableBackend};
 use crate::engine::OnnxEngine;
 use crate::error::{BobineError, Result};
+use crate::format::{InputFormat, looks_like_jats_article};
+use crate::ir::{
+    BBox, ConvertedIr, Item, MathSplice, Node, NodeDraft, NodeId, PageRender, Provenance,
+    display_latex_from_markdown, picture_src_from_markdown,
+};
 use crate::math_source::{EmbeddedFile, MathOrigin, MathSourceReport, MathSpan};
 use crate::pdf_source::{PdfDocumentSource, PdfSource, SourceChar};
+use crate::progress::{Phase, PhaseEvent};
 use crate::rapid_layout::LayoutRegion;
 use crate::render_gate::{
     GateAction, RenderGateStats, gate_tokens, render_gate_decision, version_in_scope, word_jaccard,
 };
-use crate::report::{ConversionReport, IssueKind, PageIssue, RunStatus};
+use crate::report::{ConversionReport, ConvertedOutput, IssueKind, PageIssue, RunStatus, Stage};
 
-/// Progress / cancellation hooks for long-running conversions.
+/// Progress, cancellation and phase hooks for long-running conversions.
+///
+/// Build it with [`ProgressHooks::new`] (or [`Default`]) and the `with_*`
+/// methods. `#[non_exhaustive]` since 0.11, so a new hook is not a breaking
+/// release; the fields stay `pub` for reading and replacing.
 ///
 /// - `should_continue`: return `false` to stop after the current page.
 /// - `on_page`: called as `(page_index, page_count)` (0-based index).
+/// - `on_phase`: called as `(phase, event)` around each phase of the run —
+///   see [`Phase`] for the exact contract.
+#[non_exhaustive]
 pub struct ProgressHooks<'a> {
+    /// Cancellation gate, asked before every page.
     pub should_continue: Box<dyn Fn() -> bool + 'a>,
+    /// Per-page progress callback.
     pub on_page: Box<dyn Fn(usize, usize) + 'a>,
+    /// Coarse phase callback ([`Phase`] + [`PhaseEvent`]).
+    pub on_phase: Box<dyn Fn(Phase, PhaseEvent) + 'a>,
 }
 
 impl Default for ProgressHooks<'_> {
@@ -34,8 +51,55 @@ impl Default for ProgressHooks<'_> {
         Self {
             should_continue: Box::new(|| true),
             on_page: Box::new(|_, _| {}),
+            on_phase: Box::new(|_, _| {}),
         }
     }
+}
+
+impl<'a> ProgressHooks<'a> {
+    /// Hooks that observe nothing and never cancel — the same as
+    /// [`Default`].
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Replace the cancellation gate.
+    pub fn with_should_continue(mut self, f: impl Fn() -> bool + 'a) -> Self {
+        self.should_continue = Box::new(f);
+        self
+    }
+
+    /// Replace the per-page callback.
+    pub fn with_on_page(mut self, f: impl Fn(usize, usize) + 'a) -> Self {
+        self.on_page = Box::new(f);
+        self
+    }
+
+    /// Replace the phase callback.
+    pub fn with_on_phase(mut self, f: impl Fn(Phase, PhaseEvent) + 'a) -> Self {
+        self.on_phase = Box::new(f);
+        self
+    }
+}
+
+/// Emit one phase event through the caller's `on_phase` hook.
+fn emit_phase(hooks: &ProgressHooks<'_>, phase: Phase, event: PhaseEvent) {
+    (hooks.on_phase)(phase, event);
+}
+
+/// Per-run state of the [`Phase::LoadModels`] pair.
+///
+/// Models load lazily on the first page that takes the ONNX path, so the pair
+/// is emitted from there and only once per run.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum ModelsPhase {
+    /// Nothing emitted yet in this run.
+    #[default]
+    Pending,
+    /// `Started` emitted; waiting for the load that completes it.
+    Started,
+    /// Pair emitted; the run reuses the sessions from here on.
+    Done,
 }
 
 // ---------------------------------------------------------------------------
@@ -321,7 +385,7 @@ fn figure_block(ctx: &RegionCtx<'_>, bbox: Rect, block_no: usize) -> Option<Stri
     let matched = best_embedded_match(&bbox, ctx.assets, 0.6)
         .and_then(|ai| ctx.assets.get(ai))
         .filter(|a| {
-            a.bbox_pts.map_or(false, |b| {
+            a.bbox_pts.is_some_and(|b| {
                 (b.width as f64) * (b.height as f64) >= ctx.config.render.min_figure_area_pts
             })
         });
@@ -395,22 +459,22 @@ fn text_block(
     if already {
         return None;
     }
-    if let Some(crop) = crop_image(ctx.img, base, ctx.dpi, 0.0) {
-        if let Ok(lines) = engine.ocr_lines(&crop) {
-            let t: String = lines
-                .into_iter()
-                .map(|l| l.text)
-                .filter(|t| !t.is_empty())
-                .collect::<Vec<_>>()
-                .join(" ");
-            if !t.trim().is_empty() {
-                ocr_claimed.push(base);
-                let mut t = t;
-                if lab.contains("title") {
-                    t = format!("## {}", t);
-                }
-                return Some(t);
+    if let Some(crop) = crop_image(ctx.img, base, ctx.dpi, 0.0)
+        && let Ok(lines) = engine.ocr_lines(&crop)
+    {
+        let t: String = lines
+            .into_iter()
+            .map(|l| l.text)
+            .filter(|t| !t.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        if !t.trim().is_empty() {
+            ocr_claimed.push(base);
+            let mut t = t;
+            if lab.contains("title") {
+                t = format!("## {}", t);
             }
+            return Some(t);
         }
     }
     None
@@ -434,6 +498,9 @@ struct PotatrPrepass {
 
 /// POTATR page pre-pass (P2). Returns claims, or an empty pre-pass when the
 /// backend, the word gate, or the forward pass says not to.
+// Eight stage inputs are threaded from region dispatch; grouping them would
+// add a struct just for this call, for a pure style lint.
+#[allow(clippy::too_many_arguments)]
 fn potatr_prepass(
     config: &ConverterConfig,
     engine: &mut OnnxEngine,
@@ -573,7 +640,7 @@ fn potatr_route_claims(
             if iou > iou_t || cover > iou_t {
                 suppressed[ri] = true;
                 let anchor_iou = crate::rapid_potatr::rect_iou(&table.bbox, rb);
-                if best.map_or(true, |(bi, _)| anchor_iou > bi) {
+                if best.is_none_or(|(bi, _)| anchor_iou > bi) {
                     best = Some((anchor_iou, ri));
                 }
             }
@@ -723,23 +790,20 @@ fn table_block(
     }
     if let Some(crop) = crop_image(ctx.img, bbox, ctx.dpi, 0.0) {
         // Scanned table: OCR the crop, then SLANet-plus structure.
-        match engine
+        if let Ok(Ok(Some(html))) = engine
             .ocr_lines(&crop)
             .map(|lines| engine.recognize_table(&crop, &lines))
         {
-            Ok(Ok(Some(html))) => {
-                info!(
-                    "page {}: table recognized ({}px crop)",
-                    ctx.page_index + 1,
-                    crop.width()
-                );
-                return if ctx.config.text.convert_html_tables {
-                    crate::tables::html_tables_to_gfm(&html)
-                } else {
-                    html
-                };
-            }
-            Ok(Ok(None)) | Ok(Err(_)) | Err(_) => {}
+            info!(
+                "page {}: table recognized ({}px crop)",
+                ctx.page_index + 1,
+                crop.width()
+            );
+            return if ctx.config.text.convert_html_tables {
+                crate::tables::html_tables_to_gfm(&html)
+            } else {
+                html
+            };
         }
     }
     format!("[table: {}]", region_label)
@@ -879,6 +943,9 @@ fn sanitize_ocr_latex(config: &ConverterConfig, latex: &str) -> Option<String> {
     }
 }
 
+// Eight stage inputs are threaded from region dispatch; grouping them would
+// change the stage signature for a pure style lint.
+#[allow(clippy::too_many_arguments)]
 fn math_blocks(
     ctx: &RegionCtx<'_>,
     pdf: &mut dyn PdfSource,
@@ -889,204 +956,412 @@ fn math_blocks(
     page_math_boxes: &mut Vec<Rect>,
     ocr_spans: &mut usize,
 ) -> Result<Vec<String>> {
-    let lines = &ctx.region_lines[ri];
-    let region = &ctx.sorted[ri];
-    let line_height = ctx.line_height;
-    let page_index = ctx.page_index;
-    let mut out: Vec<String> = Vec::new();
     let page_h_px = ctx.img.height() as f64;
     let page_px = ctx.img.width() as f64 * page_h_px;
     // region coords are already render pixels - no extra scale
-    let w_px = (region.x1 - region.x0) as f64;
-    let h_px = (region.y1 - region.y0) as f64;
-    let plausible = h_px <= 0.25 * page_h_px && w_px * h_px <= 0.15 * page_px;
+    let (w_px, h_px) = region_size_px(&ctx.sorted[ri]);
+    let plausible = formula_region_plausible(w_px, h_px, page_px, page_h_px);
 
     // Hybrid refinement (born-digital pages): intersect the layout formula
     // region with text-layer math boxes. The layout model localizes
     // formulas only at paragraph granularity; glyph geometry pins the
     // actual equation strips. Region prose is kept and formulas are
     // spliced in, mirroring SURGICAL mode.
-    let margin = 6.0_f32;
-    let refined: Vec<Rect> = page_math_boxes
-        .iter()
-        .copied()
-        .filter(|b| {
-            let cx = b.x + b.width / 2.0;
-            let cy = b.y + b.height / 2.0;
-            cx >= bbox.x - margin
-                && cx <= bbox.x + bbox.width + margin
-                && cy >= bbox.y - margin
-                && cy <= bbox.y + bbox.height + margin
-        })
-        .collect();
-    if !refined.is_empty() {
-        // consume so overlapping regions cannot re-emit them
-        let taken = refined.clone();
-        page_math_boxes.retain(|b| !taken.iter().any(|t| t.x == b.x && t.y == b.y));
-    }
-
-    if std::env::var("BOB_DEBUG_HYBRID").is_ok() {
-        eprintln!(
-            "HYBRID p{} region pt=({:.0},{:.0},{:.0},{:.0}) mathboxes={} refined={}",
-            page_index + 1,
-            bbox.x,
-            bbox.y,
-            bbox.width,
-            bbox.height,
-            page_math_boxes.len(),
-            refined.len()
-        );
-        for b in page_math_boxes.iter().take(10) {
-            eprintln!(
-                "  mb x={:.0} y={:.0} w={:.0} h={:.0}",
-                b.x, b.y, b.width, b.height
-            );
-        }
-    }
-    if !refined.is_empty() {
-        let text = region_lines_to_text(ctx.page_chars, lines);
-        let mut reps: Vec<(String, String)> = Vec::new();
-        // Fewer, better crops: gate members first (unchanged semantics —
-        // nothing previously skipped gets decoded), then cluster
-        // same-line whitespace-separated survivors so each cluster costs
-        // one decode. The first member's needle takes the merged LaTeX;
-        // absorbed members' needles are deleted (the merged decode covers
-        // them); inter-box prose never enters a cluster, so positioning
-        // is preserved.
-        let gated: Vec<Rect> = refined
-            .iter()
-            .copied()
-            .filter(|rb| {
-                // Gate 1: skip labels ("(4)"), artifacts and tiny
-                // inline fragments - splicing them is pure noise.
-                if rb.width < 40.0 {
-                    return false;
-                }
-                // Gate 2: display-style boxes only. Boxes taller
-                // than ~3 lines are merged blobs of display
-                // equations interleaved with inline-math prose
-                // lines; cropping them yields garbage.
-                let display = rb.height > 1.6 * line_height
-                    || rb.width > ctx.config.text.formula_inline_max_width_pts as f32;
-                display && rb.height <= 3.0 * line_height
-            })
-            .collect();
-        for cluster in cluster_math_boxes(&gated, ctx.page_chars, line_height) {
-            // Glyph-tight boxes: no padding, padding only bleeds
-            // neighbouring text lines into the crop.
-            let t_rec = std::time::Instant::now();
-            let crop_res = crop_image(ctx.img, cluster.bounds, ctx.dpi, 0.0);
-            if std::env::var("BOB_DEBUG_HYBRID").is_ok() {
-                eprintln!(
-                    "HYBRID-crop p{} w={:.0} h={:.0} (lh={:.1}) members={}",
-                    page_index + 1,
-                    cluster.bounds.width,
-                    cluster.bounds.height,
-                    line_height,
-                    cluster.members.len(),
-                );
-            }
-            if let Some(crop) = crop_res {
-                if crop.width() < 4 || crop.height() < 4 {
-                    continue;
-                }
-                let p = ctx.work_dir.join(format!(
-                    "_reg_hf_{}_{}.png",
-                    page_index,
-                    block_no + reps.len()
-                ));
-                if crop.save(&p).is_ok() {
-                    // Token budget proportional to crop area: a mis-cropped
-                    // sliver cannot contain a large equation, and the cap
-                    // turns runaway decodes (measured: 2600 chars / 28 s
-                    // from a 153x30pt fragment) into fast failures.
-                    let budget = ((cluster.bounds.width * cluster.bounds.height) / 40.0)
-                        .clamp(64.0, 512.0) as usize;
-                    if let Some(latex) = engine.recognize_formula_capped(&p, budget)? {
-                        let Some(latex) = sanitize_ocr_latex(ctx.config, &latex) else {
-                            continue;
-                        };
-                        if std::env::var("BOB_DEBUG_HYBRID").is_ok() {
-                            eprintln!("HYBRID-png {}", p.display());
-                            eprintln!(
-                                "HYBRID-ocr p{} {} chars in {:?}",
-                                page_index + 1,
-                                latex.len(),
-                                t_rec.elapsed()
-                            );
-                        }
-                        if plausible_display_latex(&latex) {
-                            if let Some((first, rest)) = cluster.members.split_first() {
-                                let needle = region_text(pdf, page_index, *first);
-                                reps.push((needle, format!("$$\n{}\n$$", latex)));
-                                *ocr_spans += 1;
-                                for m in rest {
-                                    reps.push((region_text(pdf, page_index, *m), String::new()));
-                                }
-                            }
-                        } else if std::env::var("BOB_DEBUG_HYBRID").is_ok() {
-                            eprintln!("HYBRID-reject p{} {:?}", page_index + 1, latex);
-                        }
-                    }
-                }
-            }
-        }
-        if !text.trim().is_empty() {
-            out.push(splice(&text, &reps));
-            return Ok(out);
-        }
-        if !reps.is_empty() {
-            for (_, wrapped) in reps {
-                out.push(wrapped);
-            }
-            return Ok(out);
-        }
+    let refined = refined_math_boxes(page_math_boxes, bbox);
+    debug_math_boxes(ctx.page_index, bbox, page_math_boxes, &refined);
+    if !refined.is_empty()
+        && let Some(blocks) =
+            refined_strip_blocks(ctx, pdf, engine, ri, block_no, &refined, ocr_spans)?
+    {
+        return Ok(blocks);
     }
 
     // Fallback (scans / no text layer): TexTeller on the whole region crop,
     // unless the box is implausibly large - a full autoregressive decode of
     // body text costs tens of seconds and yields garbage LaTeX.
     if !plausible {
-        tracing::warn!(
-            "page {}: implausible {} region ({:.0}x{:.0}px, {:.0}% of page); treating as text",
-            page_index + 1,
-            region.label,
-            w_px,
-            h_px,
-            100.0 * (w_px * h_px) / page_px
-        );
-        let text = region_lines_to_text(ctx.page_chars, lines);
-        if !text.trim().is_empty() {
-            out.push(text);
-        }
-        return Ok(out);
+        return Ok(implausible_region_blocks(ctx, ri, w_px, h_px, page_px));
     }
+    if let Some(blocks) = whole_region_blocks(ctx, engine, ri, bbox, block_no, ocr_spans)? {
+        return Ok(blocks);
+    }
+    Ok(Vec::new())
+}
+
+/// Extent of one layout region in render pixels. Region coords carry the
+/// render scale already, so no extra scale factor applies.
+fn region_size_px(region: &LayoutRegion) -> (f64, f64) {
+    (
+        (region.x1 - region.x0) as f64,
+        (region.y1 - region.y0) as f64,
+    )
+}
+
+/// A formula region is worth a whole-crop autoregressive decode only when it
+/// is at most a quarter of the page height and covers at most 15% of the page
+/// area - anything larger is body text the layout model mislabeled.
+fn formula_region_plausible(w_px: f64, h_px: f64, page_px: f64, page_h_px: f64) -> bool {
+    h_px <= 0.25 * page_h_px && w_px * h_px <= 0.15 * page_px
+}
+
+/// Slack (points) around the layout region in which a text-layer math box
+/// center still counts as belonging to that region.
+const MATH_BOX_MARGIN_PTS: f32 = 6.0;
+
+/// Text-layer math boxes whose centers fall inside `bbox` grown by
+/// `MATH_BOX_MARGIN_PTS`. Claimed boxes are consumed from `page_math_boxes`
+/// so overlapping regions cannot re-emit them.
+fn refined_math_boxes(page_math_boxes: &mut Vec<Rect>, bbox: Rect) -> Vec<Rect> {
+    let refined: Vec<Rect> = page_math_boxes
+        .iter()
+        .copied()
+        .filter(|b| math_box_belongs(b, bbox, MATH_BOX_MARGIN_PTS))
+        .collect();
+    if !refined.is_empty() {
+        // consume so overlapping regions cannot re-emit them
+        let taken = refined.clone();
+        page_math_boxes.retain(|b| !taken.iter().any(|t| t.x == b.x && t.y == b.y));
+    }
+    refined
+}
+
+/// True when the box center lies inside the region box grown by `margin`.
+fn math_box_belongs(b: &Rect, bbox: Rect, margin: f32) -> bool {
+    let cx = b.x + b.width / 2.0;
+    let cy = b.y + b.height / 2.0;
+    cx >= bbox.x - margin
+        && cx <= bbox.x + bbox.width + margin
+        && cy >= bbox.y - margin
+        && cy <= bbox.y + bbox.height + margin
+}
+
+/// `BOB_DEBUG_HYBRID` trace of the refinement: the region box, how many
+/// text-layer math boxes are left on the page after consumption, how many
+/// this region claimed, and the first few survivors.
+fn debug_math_boxes(page_index: usize, bbox: Rect, page_math_boxes: &[Rect], refined: &[Rect]) {
+    if std::env::var("BOB_DEBUG_HYBRID").is_err() {
+        return;
+    }
+    eprintln!(
+        "HYBRID p{} region pt=({:.0},{:.0},{:.0},{:.0}) mathboxes={} refined={}",
+        page_index + 1,
+        bbox.x,
+        bbox.y,
+        bbox.width,
+        bbox.height,
+        page_math_boxes.len(),
+        refined.len()
+    );
+    for b in page_math_boxes.iter().take(10) {
+        eprintln!(
+            "  mb x={:.0} y={:.0} w={:.0} h={:.0}",
+            b.x, b.y, b.width, b.height
+        );
+    }
+}
+
+/// Refined-strip path: gate the region's text-layer math boxes, cluster the
+/// survivors so each cluster costs one decode, decode the crops and splice the
+/// LaTeX into the region's prose. `None` when nothing was decoded, so the
+/// caller can fall through to the whole-region paths.
+fn refined_strip_blocks(
+    ctx: &RegionCtx<'_>,
+    pdf: &mut dyn PdfSource,
+    engine: &mut OnnxEngine,
+    ri: usize,
+    block_no: usize,
+    refined: &[Rect],
+    ocr_spans: &mut usize,
+) -> Result<Option<Vec<String>>> {
+    let line_height = ctx.line_height;
+    let page_index = ctx.page_index;
+    let mut reps: Vec<(String, String)> = Vec::new();
+    // Fewer, better crops: gate members first (unchanged semantics —
+    // nothing previously skipped gets decoded), then cluster
+    // same-line whitespace-separated survivors so each cluster costs
+    // one decode. The first member's needle takes the merged LaTeX;
+    // absorbed members' needles are deleted (the merged decode covers
+    // them); inter-box prose never enters a cluster, so positioning
+    // is preserved.
+    let gated = gated_math_members(
+        refined,
+        line_height,
+        ctx.config.text.formula_inline_max_width_pts as f32,
+    );
+    for cluster in cluster_math_boxes(&gated, ctx.page_chars, line_height) {
+        let strip_no = block_no + reps.len();
+        let Some(latex) = recognize_cluster_latex(ctx, engine, &cluster, strip_no)? else {
+            continue;
+        };
+        if let Some((first, rest)) = cluster.members.split_first() {
+            let needle = region_text(pdf, page_index, *first);
+            reps.push((needle, format!("$$\n{}\n$$", latex)));
+            *ocr_spans += 1;
+            for m in rest {
+                reps.push((region_text(pdf, page_index, *m), String::new()));
+            }
+        }
+    }
+    Ok(splice_refined_text(ctx, ri, reps))
+}
+
+/// Emit the refined strip: the region's prose with the decoded formulas
+/// spliced in, or - when the region has no text layer at all - the bare
+/// LaTeX blocks. `None` when there is neither prose nor LaTeX.
+fn splice_refined_text(
+    ctx: &RegionCtx<'_>,
+    ri: usize,
+    reps: Vec<(String, String)>,
+) -> Option<Vec<String>> {
+    let text = region_lines_to_text(ctx.page_chars, &ctx.region_lines[ri]);
+    if !text.trim().is_empty() {
+        return Some(vec![splice(&text, &reps)]);
+    }
+    if reps.is_empty() {
+        return None;
+    }
+    Some(reps.into_iter().map(|(_, wrapped)| wrapped).collect())
+}
+
+/// Gate the refined members before cropping: gate 1 skips labels ("(4)"),
+/// artifacts and tiny inline fragments - splicing them is pure noise; gate 2
+/// keeps display-style boxes only.
+fn gated_math_members(refined: &[Rect], line_height: f32, inline_max_width: f32) -> Vec<Rect> {
+    refined
+        .iter()
+        .copied()
+        .filter(|rb| display_math_member(rb, line_height, inline_max_width))
+        .collect()
+}
+
+/// Boxes taller than ~3 lines are merged blobs of display equations
+/// interleaved with inline-math prose lines, and cropping them yields
+/// garbage; boxes never wider than the inline-math threshold and no taller
+/// than 1.6 lines are inline fragments, not display strips.
+fn display_math_member(rb: &Rect, line_height: f32, inline_max_width: f32) -> bool {
+    if rb.width < 40.0 {
+        return false;
+    }
+    let display = rb.height > 1.6 * line_height || rb.width > inline_max_width;
+    display && rb.height <= 3.0 * line_height
+}
+
+/// Crop, save, decode and sanitize one clustered formula strip. `None` when
+/// the crop is unusable, the decode is empty, sanitizing drops it, or the
+/// LaTeX is implausible (prose hallucinated from a garbage crop).
+fn recognize_cluster_latex(
+    ctx: &RegionCtx<'_>,
+    engine: &mut OnnxEngine,
+    cluster: &MathCluster,
+    strip_no: usize,
+) -> Result<Option<String>> {
+    let t_rec = std::time::Instant::now();
+    let Some((p, budget)) = save_cluster_crop(ctx, cluster, strip_no) else {
+        return Ok(None);
+    };
+    let Some(latex) = engine.recognize_formula_capped(&p, budget)? else {
+        return Ok(None);
+    };
+    let Some(latex) = sanitize_ocr_latex(ctx.config, &latex) else {
+        return Ok(None);
+    };
+    if std::env::var("BOB_DEBUG_HYBRID").is_ok() {
+        eprintln!("HYBRID-png {}", p.display());
+        eprintln!(
+            "HYBRID-ocr p{} {} chars in {:?}",
+            ctx.page_index + 1,
+            latex.len(),
+            t_rec.elapsed()
+        );
+    }
+    if plausible_display_latex(&latex) {
+        return Ok(Some(latex));
+    }
+    if std::env::var("BOB_DEBUG_HYBRID").is_ok() {
+        eprintln!("HYBRID-reject p{} {:?}", ctx.page_index + 1, latex);
+    }
+    Ok(None)
+}
+
+/// Glyph-tight cluster crop - no padding, which would only bleed neighbouring
+/// text lines into the crop - saved under the page work dir, with the decode
+/// budget its area allows.
+fn save_cluster_crop(
+    ctx: &RegionCtx<'_>,
+    cluster: &MathCluster,
+    strip_no: usize,
+) -> Option<(PathBuf, usize)> {
+    let crop_res = crop_image(ctx.img, cluster.bounds, ctx.dpi, 0.0);
+    if std::env::var("BOB_DEBUG_HYBRID").is_ok() {
+        eprintln!(
+            "HYBRID-crop p{} w={:.0} h={:.0} (lh={:.1}) members={}",
+            ctx.page_index + 1,
+            cluster.bounds.width,
+            cluster.bounds.height,
+            ctx.line_height,
+            cluster.members.len(),
+        );
+    }
+    let crop = crop_res?;
+    if crop.width() < 4 || crop.height() < 4 {
+        return None;
+    }
+    let p = ctx
+        .work_dir
+        .join(format!("_reg_hf_{}_{}.png", ctx.page_index, strip_no));
+    if crop.save(&p).is_err() {
+        return None;
+    }
+    Some((p, crop_decode_budget(cluster.bounds)))
+}
+
+/// Token budget proportional to crop area: a mis-cropped sliver cannot
+/// contain a large equation, and the cap turns runaway decodes (measured:
+/// 2600 chars / 28 s from a 153x30pt fragment) into fast failures.
+fn crop_decode_budget(bounds: Rect) -> usize {
+    ((bounds.width * bounds.height) / 40.0).clamp(64.0, 512.0) as usize
+}
+
+/// Implausibly large formula box: a full autoregressive decode of body text
+/// costs tens of seconds and yields garbage LaTeX, so warn and treat the
+/// region as text instead.
+fn implausible_region_blocks(
+    ctx: &RegionCtx<'_>,
+    ri: usize,
+    w_px: f64,
+    h_px: f64,
+    page_px: f64,
+) -> Vec<String> {
+    tracing::warn!(
+        "page {}: implausible {} region ({:.0}x{:.0}px, {:.0}% of page); treating as text",
+        ctx.page_index + 1,
+        ctx.sorted[ri].label,
+        w_px,
+        h_px,
+        100.0 * (w_px * h_px) / page_px
+    );
+    let text = region_lines_to_text(ctx.page_chars, &ctx.region_lines[ri]);
+    if text.trim().is_empty() {
+        Vec::new()
+    } else {
+        vec![text]
+    }
+}
+
+/// Whole-region path: TexTeller on the padded region crop, or the region's
+/// text layer when it has one. `None` when neither exists.
+fn whole_region_blocks(
+    ctx: &RegionCtx<'_>,
+    engine: &mut OnnxEngine,
+    ri: usize,
+    bbox: Rect,
+    block_no: usize,
+    ocr_spans: &mut usize,
+) -> Result<Option<Vec<String>>> {
     // Born-digital shortcut: if the text layer has content here but the
     // heuristic found no math boxes, the region provably contains no
     // equation - do not spend a multi-second decode on prose. TexTeller
     // only when the text layer is empty (scans, image-only equations),
     // and even then the decode is budgeted by crop area.
-    let text = region_lines_to_text(ctx.page_chars, lines);
-    if text.trim().is_empty() {
-        if let Some(crop) = crop_image(ctx.img, bbox, ctx.dpi, ctx.config.text.formula_pad_pts) {
-            if crop.width() >= 4 && crop.height() >= 4 {
-                let p = ctx.work_dir.join(format!("_reg_f_{}.png", block_no));
-                if crop.save(&p).is_ok() {
-                    let budget = ((bbox.width * bbox.height) / 40.0).clamp(64.0, 512.0) as usize;
-                    if let Some(latex) = engine.recognize_formula_capped(&p, budget)? {
-                        if let Some(latex) = sanitize_ocr_latex(ctx.config, &latex) {
-                            out.push(format!("$$\n{}\n$$", latex));
-                            *ocr_spans += 1;
-                            return Ok(out);
-                        }
-                    }
-                }
-            }
-        }
-    } else {
-        out.push(text);
+    let text = region_lines_to_text(ctx.page_chars, &ctx.region_lines[ri]);
+    if !text.trim().is_empty() {
+        return Ok(Some(vec![text]));
     }
-    Ok(out)
+    let Some((p, budget)) = save_region_crop(ctx, bbox, block_no) else {
+        return Ok(None);
+    };
+    let Some(latex) = engine.recognize_formula_capped(&p, budget)? else {
+        return Ok(None);
+    };
+    let Some(latex) = sanitize_ocr_latex(ctx.config, &latex) else {
+        return Ok(None);
+    };
+    *ocr_spans += 1;
+    Ok(Some(vec![format!("$$\n{}\n$$", latex)]))
+}
+
+/// Padded whole-region crop, saved under the page work dir, with the decode
+/// budget its area allows.
+fn save_region_crop(ctx: &RegionCtx<'_>, bbox: Rect, block_no: usize) -> Option<(PathBuf, usize)> {
+    let crop = crop_image(ctx.img, bbox, ctx.dpi, ctx.config.text.formula_pad_pts)?;
+    if crop.width() < 4 || crop.height() < 4 {
+        return None;
+    }
+    let p = ctx.work_dir.join(format!("_reg_f_{}.png", block_no));
+    if crop.save(&p).is_err() {
+        return None;
+    }
+    Some((p, crop_decode_budget(bbox)))
+}
+
+/// Convert a `pdf_oxide` rect to the IR's `[x0, y0, x1, y1]` PDF points.
+fn bbox_from_rect(rect: Rect) -> BBox {
+    BBox {
+        x0: rect.x,
+        y0: rect.y,
+        x1: rect.x + rect.width,
+        y1: rect.y + rect.height,
+    }
+}
+
+/// Bounding box of one glyph line (top-down PDF points), when it has glyphs.
+fn line_bbox(page_chars: &[SourceChar], line: &[usize]) -> Option<BBox> {
+    let mut rects = line.iter().map(|&i| page_chars[i].bbox);
+    let first = rects.next()?;
+    let bbox = rects.fold(bbox_from_rect(first), |mut acc, r| {
+        let b = bbox_from_rect(r);
+        acc.x0 = acc.x0.min(b.x0);
+        acc.y0 = acc.y0.min(b.y0);
+        acc.x1 = acc.x1.max(b.x1);
+        acc.y1 = acc.y1.max(b.y1);
+        acc
+    });
+    Some(bbox)
+}
+
+/// Push one Markdown block and its typed IR node in lockstep, so block order
+/// and node order can never drift.
+fn push_typed_block(
+    blocks: &mut Vec<String>,
+    nodes: &mut Vec<NodeDraft>,
+    markdown: String,
+    item: Item,
+    bbox: Option<BBox>,
+) {
+    nodes.push(NodeDraft { item, bbox });
+    blocks.push(markdown);
+}
+
+/// Push a math region's blocks as `Item::Formula` nodes in the same order.
+fn push_math_blocks(
+    blocks: &mut Vec<String>,
+    nodes: &mut Vec<NodeDraft>,
+    region_blocks: Vec<String>,
+    bbox: Rect,
+) {
+    for markdown in region_blocks {
+        let item = Item::Formula {
+            latex: display_latex_from_markdown(&markdown),
+            markdown: markdown.clone(),
+        };
+        push_typed_block(blocks, nodes, markdown, item, Some(bbox_from_rect(bbox)));
+    }
+}
+
+fn picture_item(markdown: String) -> Item {
+    let src = picture_src_from_markdown(&markdown);
+    Item::Picture { markdown, src }
+}
+
+/// POTATR table box (render pixels) converted to PDF points.
+fn potatr_table_bbox(table: &crate::rapid_potatr::PotatrTable, scale: f32) -> BBox {
+    let b = table.bbox;
+    BBox {
+        x0: b[0] / scale,
+        y0: b[1] / scale,
+        x1: b[2] / scale,
+        y1: b[3] / scale,
+    }
 }
 
 /// Seam repair: glyphs covered by NO emitting region (seams between
@@ -1099,12 +1374,16 @@ fn math_blocks(
 /// re-emitted into `blocks` — only homeless lines reach the output.
 /// Moving this before dispatch would change output (goldens); do that
 /// as a deliberate behavior fix, not a refactor.
+// Stage inputs are threaded from region dispatch; grouping them would
+// change the stage signature for a pure style lint.
+#[allow(clippy::too_many_arguments)]
 fn repair_seams(
     page_chars: &[SourceChar],
     sorted: &[crate::rapid_layout::LayoutRegion],
     glyph_owner: &[Option<usize>],
     region_lines: &mut [Vec<Vec<usize>>],
     blocks: &mut Vec<String>,
+    nodes: &mut Vec<NodeDraft>,
     scale: f32,
     page_index: usize,
 ) {
@@ -1117,69 +1396,26 @@ fn repair_seams(
     let pad_px = 8.0 * scale; // tolerance around each layout box (px)
     let mut homeless = 0usize;
     for line in cluster_lines(page_chars, &unowned) {
-        let lx0 = line
-            .iter()
-            .map(|&i| page_chars[i].bbox.x)
-            .fold(f32::INFINITY, f32::min);
-        let ly0 = line
-            .iter()
-            .map(|&i| page_chars[i].bbox.y)
-            .fold(f32::INFINITY, f32::min);
-        let lx1 = line
-            .iter()
-            .map(|&i| page_chars[i].bbox.x + page_chars[i].bbox.width)
-            .fold(f32::NEG_INFINITY, f32::max);
-        let ly1 = line
-            .iter()
-            .map(|&i| page_chars[i].bbox.y + page_chars[i].bbox.height)
-            .fold(f32::NEG_INFINITY, f32::max);
-        let cx = (lx0 + lx1) * 0.5 * scale;
-        let cy = (ly0 + ly1) * 0.5 * scale;
-        // Regions whose PADDED box contains the line center; nearest
-        // vertical edge wins (seams are mostly horizontal slivers).
-        let mut best: Option<(f32, usize)> = None;
-        for (ri, region) in sorted.iter().enumerate() {
-            if region_claim_priority(&region.label) == CLAIM_NONE {
-                continue;
-            }
-            if cx >= region.x0 - pad_px
-                && cx <= region.x1 + pad_px
-                && cy >= region.y0 - pad_px
-                && cy <= region.y1 + pad_px
-            {
-                let d = if cy < region.y0 {
-                    region.y0 - cy
-                } else if cy > region.y1 {
-                    cy - region.y1
-                } else {
-                    0.0
-                };
-                if best.map_or(true, |(bd, _)| d < bd) {
-                    best = Some((d, ri));
-                }
-            }
-        }
-        match best {
-            Some((_, ri)) => {
+        let (cx, cy) = line_center_px(page_chars, &line, scale);
+        match nearest_seam_region(sorted, cx, cy, pad_px) {
+            Some(ri) => {
                 region_lines[ri].push(line);
                 // Re-sort this region's lines back into reading order.
                 region_lines[ri].sort_by(|a, b| {
-                    let ay = a
-                        .iter()
-                        .map(|&i| page_chars[i].bbox.y)
-                        .fold(f32::INFINITY, f32::min);
-                    let by = b
-                        .iter()
-                        .map(|&i| page_chars[i].bbox.y)
-                        .fold(f32::INFINITY, f32::min);
-                    ay.partial_cmp(&by).unwrap_or(std::cmp::Ordering::Equal)
+                    line_top(page_chars, a)
+                        .partial_cmp(&line_top(page_chars, b))
+                        .unwrap_or(std::cmp::Ordering::Equal)
                 });
             }
             None => {
                 homeless += line.len();
+                let bbox = line_bbox(page_chars, &line);
                 let t = region_lines_to_text(page_chars, &[line]);
                 if !t.trim().is_empty() {
-                    blocks.push(t);
+                    let item = Item::Text {
+                        markdown: t.clone(),
+                    };
+                    push_typed_block(blocks, nodes, t, item, bbox);
                 }
             }
         }
@@ -1192,6 +1428,67 @@ fn repair_seams(
         );
     }
 }
+
+/// Topmost glyph edge of a line (page points): the reading-order sort key.
+fn line_top(page_chars: &[SourceChar], line: &[usize]) -> f32 {
+    line.iter()
+        .map(|&i| page_chars[i].bbox.y)
+        .fold(f32::INFINITY, f32::min)
+}
+
+/// Center of a line's glyph bounding box, in render pixels.
+fn line_center_px(page_chars: &[SourceChar], line: &[usize], scale: f32) -> (f32, f32) {
+    let x0 = line
+        .iter()
+        .map(|&i| page_chars[i].bbox.x)
+        .fold(f32::INFINITY, f32::min);
+    let y0 = line_top(page_chars, line);
+    let x1 = line
+        .iter()
+        .map(|&i| page_chars[i].bbox.x + page_chars[i].bbox.width)
+        .fold(f32::NEG_INFINITY, f32::max);
+    let y1 = line
+        .iter()
+        .map(|&i| page_chars[i].bbox.y + page_chars[i].bbox.height)
+        .fold(f32::NEG_INFINITY, f32::max);
+    ((x0 + x1) * 0.5 * scale, (y0 + y1) * 0.5 * scale)
+}
+
+/// The claiming region whose box, padded by `pad_px`, contains the point
+/// `(cx, cy)`; the nearest vertical edge wins (seams are mostly horizontal
+/// slivers), and the first region wins a tie.
+fn nearest_seam_region(
+    sorted: &[crate::rapid_layout::LayoutRegion],
+    cx: f32,
+    cy: f32,
+    pad_px: f32,
+) -> Option<usize> {
+    let mut best: Option<(f32, usize)> = None;
+    for (ri, region) in sorted.iter().enumerate() {
+        if region_claim_priority(&region.label) == CLAIM_NONE {
+            continue;
+        }
+        let inside = cx >= region.x0 - pad_px
+            && cx <= region.x1 + pad_px
+            && cy >= region.y0 - pad_px
+            && cy <= region.y1 + pad_px;
+        if !inside {
+            continue;
+        }
+        let d = if cy < region.y0 {
+            region.y0 - cy
+        } else if cy > region.y1 {
+            cy - region.y1
+        } else {
+            0.0
+        };
+        if best.is_none_or(|(bd, _)| d < bd) {
+            best = Some((d, ri));
+        }
+    }
+    best.map(|(_, ri)| ri)
+}
+
 /// Assign WHOLE LINES, not glyphs: cluster all owned glyphs into visual
 /// lines first, then give each line to its majority owner. Per-glyph
 /// ownership alone can switch regions mid-line where two model boxes
@@ -1286,38 +1583,6 @@ pub struct RuntimeReport {
     pub passes: Vec<(&'static str, PassReport)>,
 }
 
-/// Conversion path a source file takes.
-///
-/// The one routing decision, shared by [`HybridConverter::convert`] and
-/// [`crate::pipeline::is_supported`]: a folder ingest that says "supported"
-/// must be a file the converter will actually parse.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Route {
-    Pdf,
-    Office,
-    Jats,
-    Text,
-}
-
-/// Extension-based routing (case-insensitive).
-///
-/// Structured source beats the text fallback: `.xml`/`.jats` go to the JATS
-/// parser, which only lends them meaning when the root element is
-/// `<article>` — [`crate::pipeline::is_supported`] sniffs that.
-pub(crate) fn route_for(path: &Path) -> Route {
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_lowercase();
-    match ext.as_str() {
-        "pdf" => Route::Pdf,
-        "docx" | "xlsx" | "pptx" | "doc" | "xls" | "ppt" => Route::Office,
-        "xml" | "jats" => Route::Jats,
-        _ => Route::Text,
-    }
-}
-
 /// Which path produced a page (0.10.4 report detail).
 ///
 /// Private: the public vocabulary is [`crate::report::ConversionReport`]'s
@@ -1327,6 +1592,69 @@ enum PagePath {
     Fast,
     Surgical,
     FullStructure,
+}
+
+/// One page's conversion result plus the material needed to record its IR.
+struct RoutedPage {
+    markdown: String,
+    path: PagePath,
+    ir: PageIr,
+}
+
+/// How a page is represented in the IR (built alongside the Markdown).
+enum PageIr {
+    /// One [`Item::PageText`] carrying the final per-page Markdown (fast and
+    /// surgical paths, or a full-structure page that ended on the fast path).
+    Text,
+    /// Typed region nodes plus the page-level transforms still to apply.
+    Typed {
+        nodes: Vec<NodeDraft>,
+        math_splices: Vec<MathSplice>,
+        unplaced_math: Vec<String>,
+        promote_headings: bool,
+        code_blocks: Vec<String>,
+    },
+}
+
+impl RoutedPage {
+    fn text(markdown: String, path: PagePath) -> Self {
+        Self {
+            markdown,
+            path,
+            ir: PageIr::Text,
+        }
+    }
+
+    /// Apply pattern heading promotion to the page and record it for typed
+    /// IR pages (PageText already carries the promoted Markdown).
+    fn apply_promote_headings(&mut self) {
+        self.markdown = promote_headings(&self.markdown);
+        if let PageIr::Typed {
+            promote_headings, ..
+        } = &mut self.ir
+        {
+            *promote_headings = true;
+        }
+    }
+
+    /// Append code-block fences after the page and record them for typed IR
+    /// pages.
+    fn append_code_blocks(&mut self, blocks: Vec<String>) {
+        for block in &blocks {
+            self.markdown.push_str("\n\n");
+            self.markdown.push_str(block);
+        }
+        if let PageIr::Typed { code_blocks, .. } = &mut self.ir {
+            code_blocks.extend(blocks);
+        }
+    }
+}
+
+/// Result of the full-structure page function: Markdown plus typed nodes
+/// (`None` for the gate-salvage fast-path exit).
+struct FullStructurePage {
+    markdown: String,
+    nodes: Option<Vec<NodeDraft>>,
 }
 
 pub struct HybridConverter {
@@ -1350,6 +1678,13 @@ pub struct HybridConverter {
     last_report: ConversionReport,
     /// Set by [`HybridConverter::close`]; a closed converter refuses work.
     closed: bool,
+    /// Where this run's [`Phase::LoadModels`] pair stands (0.11).
+    models_phase: ModelsPhase,
+    /// Document IR for the last conversion run (0.11.0), read through
+    /// [`HybridConverter::last_ir`]. Reset per run like `last_report`.
+    last_ir: ConvertedIr,
+    /// Per-family [`NodeId`] counters for `last_ir` (reset with it).
+    ir_counters: [u32; 6],
 }
 
 impl HybridConverter {
@@ -1363,6 +1698,9 @@ impl HybridConverter {
             last_page_count: 0,
             last_report: ConversionReport::default(),
             closed: false,
+            models_phase: ModelsPhase::default(),
+            last_ir: ConvertedIr::default(),
+            ir_counters: [0; 6],
         }
     }
 
@@ -1401,19 +1739,90 @@ impl HybridConverter {
         }
     }
 
+    /// Convert one document and return its markdown together with the run's
+    /// report (0.11.0).
+    ///
+    /// The canonical entry point: the pipeline entry-point guards (an open
+    /// converter, an existing source inside the size limit, `work_dir`
+    /// created), one dispatch by [`InputFormat::detect`], and the
+    /// [`ConversionReport`] that dispatch wrote. `report` is the same value
+    /// [`Self::last_report`] returns after the call, captured with the
+    /// markdown so a caller needs one call instead of a convert and a
+    /// follow-up question.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use bobine::{ConverterConfig, HybridConverter, ProgressHooks};
+    ///
+    /// let mut conv = HybridConverter::new(
+    ///     ConverterConfig::default(),
+    ///     std::path::Path::new("/tmp/cache"),
+    /// );
+    /// let out = conv.convert_document(
+    ///     std::path::Path::new("paper.pdf"),
+    ///     std::path::Path::new("/tmp/out"),
+    ///     &ProgressHooks::default(),
+    /// )?;
+    /// println!("{} pages, {:?}", out.report.pages_done, out.report.status);
+    /// # Ok::<(), bobine::BobineError>(())
+    /// ```
+    pub fn convert_document(
+        &mut self,
+        path: &Path,
+        work_dir: &Path,
+        hooks: &ProgressHooks<'_>,
+    ) -> Result<ConvertedOutput> {
+        self.verify_source(path)?;
+        let format = InputFormat::detect(path)?;
+        std::fs::create_dir_all(work_dir)?;
+        let markdown = self.convert_format(path, format, work_dir, hooks)?;
+        Ok(ConvertedOutput {
+            markdown,
+            report: self.last_report.clone(),
+            ir: self.last_ir.clone(),
+        })
+    }
+
     /// Convert one document to markdown on this converter.
     ///
     /// The body of the pipeline's free function, on an object the caller
-    /// holds: dispatch by extension (`.pdf` → the ONNX slots, Office →
-    /// office_oxide, text → read as UTF-8) and reuse every session this
-    /// converter already has open. That is what makes a second file cheap
-    /// instead of a model reload.
+    /// holds: dispatch by [`InputFormat::detect`] (PDF → the ONNX slots,
+    /// Office → office_oxide, JATS → its parser, text → read as UTF-8) and
+    /// reuse every session this converter already has open. That is what
+    /// makes a second file cheap instead of a model reload.
+    ///
+    /// A thin wrapper over [`Self::convert_document`] that keeps only the
+    /// markdown; call that one to get the run's report as well.
     pub fn convert_to_markdown_with(
         &mut self,
         path: &std::path::Path,
         work_dir: &std::path::Path,
         hooks: &ProgressHooks<'_>,
     ) -> crate::error::Result<String> {
+        self.convert_document(path, work_dir, hooks)
+            .map(|output| output.markdown)
+    }
+
+    /// [`Self::convert_to_markdown_with`] on a format the caller detected.
+    ///
+    /// Crate-internal: the ingest pipeline detects once and passes the answer
+    /// on, so one run reads the source prefix once instead of twice.
+    pub(crate) fn convert_to_markdown_as(
+        &mut self,
+        path: &std::path::Path,
+        format: crate::format::InputFormat,
+        work_dir: &std::path::Path,
+        hooks: &ProgressHooks<'_>,
+    ) -> crate::error::Result<String> {
+        self.verify_source(path)?;
+        std::fs::create_dir_all(work_dir)?;
+        self.convert_format(path, format, work_dir, hooks)
+    }
+
+    /// The pipeline entry-point guards: an open converter, an existing source
+    /// inside the size limit.
+    fn verify_source(&self, path: &Path) -> crate::error::Result<()> {
         self.ensure_open()?;
         if !path.is_file() {
             return Err(crate::error::BobineError::Io(std::io::Error::new(
@@ -1421,9 +1830,7 @@ impl HybridConverter {
                 format!("Document not found: {}", path.display()),
             )));
         }
-        crate::input_limits::ensure_input_file_size(path)?;
-        std::fs::create_dir_all(work_dir)?;
-        self.convert_with(path, work_dir, hooks)
+        crate::input_limits::ensure_input_file_size(path)
     }
 
     /// The full ingestion pipeline on this converter (0.9, plan B4).
@@ -1490,6 +1897,19 @@ impl HybridConverter {
         &self.last_report
     }
 
+    /// The document IR of the last conversion run (0.11.0).
+    ///
+    /// Built alongside the Markdown on every route: one
+    /// [`Item::PageText`](crate::ir::Item::PageText) per page on the fast and
+    /// surgical PDF paths and per document on non-PDF routes, or typed region
+    /// nodes on the full-structure path. Reset at the start of every run
+    /// alongside [`Self::last_report`]. Use
+    /// [`crate::export::markdown::render_markdown`] to project it back to the
+    /// returned Markdown.
+    pub fn last_ir(&self) -> &ConvertedIr {
+        &self.last_ir
+    }
+
     /// Total page count of the document the last PDF pass opened.
     ///
     /// Zero for non-PDF work or when the source reported no count. Lets the
@@ -1498,13 +1918,129 @@ impl HybridConverter {
         self.last_page_count
     }
 
+    /// Reset the IR for a new run (same point as `last_report`).
+    fn reset_ir(&mut self, promote_title: bool) {
+        self.last_ir = ConvertedIr {
+            promote_title,
+            ..Default::default()
+        };
+        self.ir_counters = [0; 6];
+    }
+
+    /// Append one node to `last_ir`, assigning its per-kind id.
+    fn push_ir_node(&mut self, item: Item, provenance: Option<Provenance>) -> NodeId {
+        let kind = item.family_index();
+        let index = self.ir_counters[kind];
+        self.ir_counters[kind] += 1;
+        let id = NodeId::from_parts(kind, index);
+        self.last_ir.nodes.push(Node {
+            id,
+            item,
+            provenance,
+        });
+        id
+    }
+
+    /// Record a non-PDF document as one `Item::PageText`.
+    fn record_document_ir(&mut self, markdown: &str) {
+        let item = Item::PageText {
+            markdown: markdown.to_string(),
+        };
+        self.push_ir_node(item, None);
+    }
+
+    /// Record the attached-JATS early return as one `Item::PageText` (before
+    /// title promotion, which the renderer applies from `promote_title`).
+    fn record_attached_jats_ir(&mut self, markdown: &str) {
+        let item = Item::PageText {
+            markdown: markdown.to_string(),
+        };
+        let provenance = Some(Provenance {
+            page: 0,
+            bbox: None,
+        });
+        self.push_ir_node(item, provenance);
+    }
+
+    /// Record one PDF page's IR (page text or typed nodes + page ops) and its
+    /// gallery tail.
+    fn record_page_ir(&mut self, page: usize, ir: PageIr, markdown: &str, gallery: &[String]) {
+        match ir {
+            PageIr::Text => self.record_text_page_ir(page, markdown, gallery),
+            PageIr::Typed {
+                nodes,
+                math_splices,
+                unplaced_math,
+                promote_headings,
+                code_blocks,
+            } => self.record_typed_page_ir(
+                page,
+                nodes,
+                PageRender {
+                    page,
+                    math_splices,
+                    unplaced_math,
+                    promote_headings,
+                    code_blocks,
+                    gallery: gallery.to_vec(),
+                },
+            ),
+        }
+    }
+
+    fn record_text_page_ir(&mut self, page: usize, markdown: &str, gallery: &[String]) {
+        let item = Item::PageText {
+            markdown: markdown.to_string(),
+        };
+        let provenance = Some(Provenance { page, bbox: None });
+        self.push_ir_node(item, provenance);
+        if !gallery.is_empty() {
+            self.last_ir.page_render.push(PageRender {
+                page,
+                gallery: gallery.to_vec(),
+                ..Default::default()
+            });
+        }
+    }
+
+    fn record_typed_page_ir(&mut self, page: usize, nodes: Vec<NodeDraft>, render: PageRender) {
+        for draft in nodes {
+            let provenance = Some(Provenance {
+                page,
+                bbox: draft.bbox,
+            });
+            self.push_ir_node(draft.item, provenance);
+        }
+        self.last_ir.page_render.push(render);
+    }
+
     // ==================================================================
     // Top-level dispatch
     // ==================================================================
 
+    /// Convert one source to markdown, dispatch by [`InputFormat::detect`].
+    ///
+    /// The size guard only: no `ensure_open`, no `create_dir_all`. That
+    /// behaviour is frozen for direct callers; [`Self::convert_document`] is
+    /// the preferred call, and the report-returning one.
     pub fn convert(&mut self, input: &Path, work_dir: &Path) -> Result<String> {
         crate::input_limits::ensure_input_file_size(input)?;
         self.convert_with(input, work_dir, &ProgressHooks::default())
+    }
+
+    /// [`Self::convert`] with caller hooks (the Python binding's `convert`).
+    ///
+    /// Same size-guard-only behaviour; [`Self::convert_document`] is the
+    /// preferred call.
+    #[cfg(feature = "extension-module")]
+    pub(crate) fn convert_with_hooks(
+        &mut self,
+        input: &Path,
+        work_dir: &Path,
+        hooks: &ProgressHooks<'_>,
+    ) -> Result<String> {
+        crate::input_limits::ensure_input_file_size(input)?;
+        self.convert_with(input, work_dir, hooks)
     }
 
     /// Route one source to its parser, hooks included.
@@ -1512,32 +2048,149 @@ impl HybridConverter {
     /// The single dispatch point behind [`Self::convert`] (default hooks) and
     /// `convert_to_markdown_with` (caller hooks). It runs no checks of its
     /// own: `convert` keeps its size guard and stays without `ensure_open`
-    /// or `create_dir_all`, which belong to the pipeline entry points.
+    /// or `create_dir_all`, which belong to the pipeline entry points. The
+    /// format comes from [`InputFormat::detect`], the one detection.
     fn convert_with(
         &mut self,
         path: &Path,
         work_dir: &Path,
         hooks: &ProgressHooks<'_>,
     ) -> Result<String> {
+        let format = InputFormat::detect(path)?;
+        self.convert_format(path, format, work_dir, hooks)
+    }
+
+    /// Dispatch one source as a format the caller already detected.
+    ///
+    /// Split from [`Self::convert_with`] so the ingest pipeline can detect
+    /// once and reuse the answer for the page count and the Excel siblings.
+    pub(crate) fn convert_format(
+        &mut self,
+        path: &Path,
+        format: InputFormat,
+        work_dir: &Path,
+        hooks: &ProgressHooks<'_>,
+    ) -> Result<String> {
         // Covers every format: a non-PDF run reports Success with zero pages.
         self.last_report = ConversionReport::default();
-        match route_for(path) {
-            Route::Pdf => self.convert_pdf_with(path, work_dir, hooks),
-            Route::Office => self.convert_office_staged(path, work_dir),
+        self.reset_ir(false);
+        match format {
+            InputFormat::Pdf => self.convert_pdf_with(path, work_dir, hooks),
+            InputFormat::Docx
+            | InputFormat::Xlsx
+            | InputFormat::Pptx
+            | InputFormat::Doc
+            | InputFormat::Xls
+            | InputFormat::Ppt => {
+                let md = self.convert_office_staged(path, format, work_dir, hooks)?;
+                self.record_document_ir(&md);
+                Ok(md)
+            }
             // Structured source beats the text fallback: JATS carries
             // MathML/table/figure structure that plain UTF-8 reading
             // would flatten into tag soup.
-            Route::Jats => {
+            InputFormat::Jats => {
+                emit_phase(hooks, Phase::Source, PhaseEvent::Started);
                 let doc = self.convert_jats(path, work_dir)?;
-                std::fs::read_to_string(&doc.md_path).map_err(BobineError::Io)
+                emit_phase(hooks, Phase::Source, PhaseEvent::Completed);
+                emit_phase(hooks, Phase::Assemble, PhaseEvent::Started);
+                let md = std::fs::read_to_string(&doc.md_path).map_err(BobineError::Io)?;
+                emit_phase(hooks, Phase::Assemble, PhaseEvent::Completed);
+                self.record_document_ir(&md);
+                Ok(md)
             }
-            Route::Text => self.convert_text(path),
+            InputFormat::Text => {
+                emit_phase(hooks, Phase::Source, PhaseEvent::Started);
+                let md = self.convert_text(path)?;
+                emit_phase(hooks, Phase::Source, PhaseEvent::Completed);
+                // The read is the whole conversion, but the pair stays so
+                // every non-PDF route reports the same two phases.
+                emit_phase(hooks, Phase::Assemble, PhaseEvent::Started);
+                emit_phase(hooks, Phase::Assemble, PhaseEvent::Completed);
+                self.record_document_ir(&md);
+                Ok(md)
+            }
+        }
+    }
+
+    /// Convert an in-memory document, when its backend takes bytes.
+    ///
+    /// `name` supplies the extension hint for [`InputFormat::detect_bytes`] and
+    /// the `<stem>.md` name JATS stages under `work_dir`; `bytes` is the whole
+    /// source, under the same size limit as a file. JATS and text convert
+    /// today — every other format refuses with
+    /// [`BobineError::UnsupportedFormat`] instead of writing `bytes` to a
+    /// temporary file behind the caller's back (PDF bytes wait until
+    /// `pdf_oxide` can open from memory).
+    ///
+    /// Emits the same phase pairs as the path routes ([`Phase::Source`] and
+    /// [`Phase::Assemble`]) and resets [`Self::last_report`], so a caller sees
+    /// one run either way. For markdown and report in one call, convert a
+    /// path with [`Self::convert_document`].
+    pub fn convert_bytes(
+        &mut self,
+        name: &str,
+        bytes: &[u8],
+        work_dir: &Path,
+        hooks: &ProgressHooks<'_>,
+    ) -> Result<String> {
+        crate::input_limits::ensure_input_bytes_size(name, bytes.len() as u64)?;
+        let format = InputFormat::detect_bytes(name, bytes)?;
+        self.last_report = ConversionReport::default();
+        self.reset_ir(false);
+        match format {
+            InputFormat::Jats => {
+                emit_phase(hooks, Phase::Source, PhaseEvent::Started);
+                let xml = std::str::from_utf8(bytes).map_err(|e| {
+                    BobineError::UnsupportedFormat(format!(
+                        "{name}: JATS input is not valid UTF-8: {e}"
+                    ))
+                })?;
+                let out = crate::jats::convert_jats_str(xml)?;
+                // Same staging as the path route: the markdown lands in
+                // `work_dir`, which is also where extracted assets go.
+                std::fs::create_dir_all(work_dir)?;
+                let stem = Path::new(name)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("document");
+                let md_path = work_dir.join(format!("{stem}.md"));
+                emit_phase(hooks, Phase::Source, PhaseEvent::Completed);
+                emit_phase(hooks, Phase::Assemble, PhaseEvent::Started);
+                std::fs::write(&md_path, &out.markdown)?;
+                emit_phase(hooks, Phase::Assemble, PhaseEvent::Completed);
+                self.record_document_ir(&out.markdown);
+                Ok(out.markdown)
+            }
+            InputFormat::Text => {
+                emit_phase(hooks, Phase::Source, PhaseEvent::Started);
+                let md = std::str::from_utf8(bytes)
+                    .map_err(|e| {
+                        BobineError::UnsupportedFormat(format!(
+                            "{name}: text input is not valid UTF-8: {e}"
+                        ))
+                    })?
+                    .to_string();
+                emit_phase(hooks, Phase::Source, PhaseEvent::Completed);
+                emit_phase(hooks, Phase::Assemble, PhaseEvent::Started);
+                emit_phase(hooks, Phase::Assemble, PhaseEvent::Completed);
+                self.record_document_ir(&md);
+                Ok(md)
+            }
+            other => Err(BobineError::UnsupportedFormat(format!(
+                "{name}: converting {other} from bytes is not supported yet; pass a path"
+            ))),
         }
     }
 
     /// Text fallback for extensions without a dedicated parser. It rejects known
     /// binary extensions and content classified as binary before reading the full
     /// file as UTF-8.
+    ///
+    /// [`InputFormat::detect`] applies the same check before it reports
+    /// [`InputFormat::Text`], so the dispatcher only gets here for text; the
+    /// guard stays for direct callers. [`Self::convert_document`] is the
+    /// preferred call.
     pub fn convert_text(&mut self, input: &Path) -> Result<String> {
         crate::input_limits::ensure_input_file_size(input)?;
         if binaryornot_rs::check::is_binary(input, true).map_err(BobineError::Io)? {
@@ -1553,6 +2206,10 @@ impl HybridConverter {
     // PDF conversion
     // ==================================================================
 
+    /// Convert a PDF to markdown, fast path and ONNX passes per the config.
+    ///
+    /// [`Self::convert_document`] is the preferred call (markdown plus the
+    /// run's report in one hand-back).
     pub fn convert_pdf(&mut self, path: &Path, work_dir: &Path) -> Result<String> {
         self.convert_pdf_with(path, work_dir, &ProgressHooks::default())
     }
@@ -1577,12 +2234,17 @@ impl HybridConverter {
         work_dir: &Path,
         hooks: &ProgressHooks<'_>,
     ) -> Result<String> {
+        let started = std::time::Instant::now();
         self.math_source_report = MathSourceReport::default();
         // Every report here is documented "for the last conversion run": a
         // warm converter must not carry the previous document's counters.
         self.gate_stats = RenderGateStats::default();
         self.last_report = ConversionReport::default();
+        self.reset_ir(self.config.text.promote_title);
         self.last_page_count = 0;
+        self.models_phase = ModelsPhase::Pending;
+
+        emit_phase(hooks, Phase::Source, PhaseEvent::Started);
         let n_pages = pdf.page_count()?;
         self.last_page_count = n_pages;
         self.last_report.pages_total = n_pages;
@@ -1592,29 +2254,28 @@ impl HybridConverter {
         } else {
             (None, Vec::new())
         };
+        emit_phase(hooks, Phase::Source, PhaseEvent::Completed);
         if let Some(markdown) = attached_jats {
             // The document's own JATS carried the text: every page is done,
             // no per-page path ran, and nothing degraded.
+            emit_phase(hooks, Phase::Assemble, PhaseEvent::Started);
             self.last_report.pages_done = n_pages;
-            return Ok(if self.config.text.promote_title {
+            self.record_attached_jats_ir(&markdown);
+            let md = if self.config.text.promote_title {
                 promote_document_title(&markdown)
             } else {
                 markdown
-            });
+            };
+            emit_phase(hooks, Phase::Assemble, PhaseEvent::Completed);
+            return Ok(md);
         }
 
         std::fs::create_dir_all(work_dir)?;
         let mut blocks: Vec<String> = Vec::with_capacity(n_pages);
 
+        emit_phase(hooks, Phase::Pages, PhaseEvent::Started);
         for i in 0..n_pages {
-            if !(hooks.should_continue)() {
-                info!("conversion cancelled at page {} of {}", i + 1, n_pages);
-                self.last_report.status = RunStatus::Cancelled;
-                self.last_report.issues.push(PageIssue::new(
-                    i,
-                    IssueKind::Cancelled,
-                    format!("cancelled at page {} of {}", i + 1, n_pages),
-                ));
+            if self.stop_before_page(hooks, started, i, n_pages) {
                 break;
             }
             (hooks.on_page)(i, n_pages);
@@ -1655,14 +2316,20 @@ impl HybridConverter {
             } else {
                 Vec::new()
             };
-            let (page_md, path) = self.route_page(pdf, i, work_dir, &assets)?;
-            let final_md = if self.config.render.extract_images
+            let RoutedPage {
+                markdown: page_md,
+                path,
+                ir: page_ir,
+            } = self.route_page(pdf, i, work_dir, &assets, hooks)?;
+            let gallery = if self.config.render.extract_images
                 && self.config.render.append_unreferenced_images
             {
-                maybe_append_gallery(page_md, &assets, &self.config.render, work_dir)
+                gallery_sources(&page_md, &assets, &self.config.render, work_dir)
             } else {
-                page_md
+                Vec::new()
             };
+            self.record_page_ir(i, page_ir, &page_md, &gallery);
+            let final_md = append_gallery_markdown(page_md, &gallery);
             blocks.push(final_md);
             match path {
                 PagePath::Fast => self.last_report.pages_fast += 1,
@@ -1672,6 +2339,8 @@ impl HybridConverter {
             self.last_report.pages_done += 1;
         }
 
+        emit_phase(hooks, Phase::Pages, PhaseEvent::Completed);
+        emit_phase(hooks, Phase::Assemble, PhaseEvent::Started);
         let mut joined = blocks.join("\n\n---\n\n");
         if !embedded_math.is_empty() {
             if !joined.trim().is_empty() {
@@ -1679,19 +2348,86 @@ impl HybridConverter {
             }
             joined.push_str(&embedded_math.join("\n\n"));
         }
+        self.last_ir.embedded_math_tail = embedded_math;
         self.finish_report();
-        Ok(if self.config.text.promote_title {
+        let md = if self.config.text.promote_title {
             promote_document_title(&joined)
         } else {
             joined
-        })
+        };
+        emit_phase(hooks, Phase::Assemble, PhaseEvent::Completed);
+        Ok(md)
+    }
+
+    /// Should the run stop before converting page `index`?
+    ///
+    /// Two stops, tried in this order: the caller's cancellation hook (which
+    /// wins when both apply, so a cancelled page keeps reporting
+    /// `Cancelled`), then the configured document timeout. Each records its
+    /// own issue and status. Kept out of the page loop so that loop's
+    /// complexity does not grow with the timeout.
+    fn stop_before_page(
+        &mut self,
+        hooks: &ProgressHooks<'_>,
+        started: std::time::Instant,
+        index: usize,
+        n_pages: usize,
+    ) -> bool {
+        if !(hooks.should_continue)() {
+            info!("conversion cancelled at page {} of {}", index + 1, n_pages);
+            self.last_report.status = RunStatus::Cancelled;
+            self.last_report.issues.push(PageIssue::new(
+                index,
+                IssueKind::Cancelled,
+                format!("cancelled at page {} of {}", index + 1, n_pages),
+            ));
+            return true;
+        }
+        self.deadline_passed(started, index, n_pages)
+    }
+
+    /// Has the configured document timeout passed by the time page `index`
+    /// is about to be converted?
+    ///
+    /// Records the stop on `true`: a `Timeout` issue on the page that was not
+    /// started and `PartialSuccess`, the way a degraded page does. The check
+    /// happens between pages only, so a single slow page can overrun the
+    /// budget; and with no timeout configured it costs an `Option` test.
+    fn deadline_passed(
+        &mut self,
+        started: std::time::Instant,
+        index: usize,
+        n_pages: usize,
+    ) -> bool {
+        let Some(limit) = self.config.runtime.document_timeout_secs else {
+            return false;
+        };
+        let elapsed = started.elapsed().as_secs_f64();
+        if elapsed <= limit {
+            return false;
+        }
+        info!(
+            "document timeout of {limit}s reached at page {} of {} (elapsed {elapsed:.3}s)",
+            index + 1,
+            n_pages
+        );
+        self.last_report.status = RunStatus::PartialSuccess;
+        self.last_report.issues.push(PageIssue::new(
+            index,
+            IssueKind::Timeout,
+            format!(
+                "document timeout of {limit}s reached at page {} of {n_pages}",
+                index + 1
+            ),
+        ));
+        true
     }
 
     /// Settle the per-run report once every page is done.
     ///
-    /// A cancelled run keeps `Cancelled`; otherwise any degraded page makes
-    /// the run `PartialSuccess`. Every finished page must have been counted
-    /// on exactly one path.
+    /// A cancelled run keeps `Cancelled`; otherwise any degraded page (or a
+    /// document timeout) makes the run `PartialSuccess`. Every finished page
+    /// must have been counted on exactly one path.
     fn finish_report(&mut self) {
         debug_assert_eq!(
             self.last_report.pages_fast
@@ -1707,6 +2443,7 @@ impl HybridConverter {
                     IssueKind::ModelFallback
                         | IssueKind::ImageExtraction
                         | IssueKind::StructuredMathUnreadable
+                        | IssueKind::Timeout
                 )
             });
             self.last_report.status = if degraded {
@@ -1772,10 +2509,10 @@ impl HybridConverter {
                 .unwrap_or_default()
                 .to_ascii_lowercase();
             if extension == "jats" {
-                if self.config.math.prefer_embedded_jats {
-                    if let Some(jats) = self.embedded_jats(&file) {
-                        return (Some(jats), Vec::new());
-                    }
+                if self.config.math.prefer_embedded_jats
+                    && let Some(jats) = self.embedded_jats(&file)
+                {
+                    return (Some(jats), Vec::new());
                 }
                 continue;
             }
@@ -1798,10 +2535,10 @@ impl HybridConverter {
                     continue;
                 }
             } else if extension == "xml" && looks_like_jats_article(xml) {
-                if self.config.math.prefer_embedded_jats {
-                    if let Some(jats) = self.embedded_jats(&file) {
-                        return (Some(jats), Vec::new());
-                    }
+                if self.config.math.prefer_embedded_jats
+                    && let Some(jats) = self.embedded_jats(&file)
+                {
+                    return (Some(jats), Vec::new());
                 }
                 continue;
             }
@@ -1945,26 +2682,21 @@ impl HybridConverter {
         index: usize,
         work_dir: &Path,
         assets: &[EmbeddedAsset],
-    ) -> Result<(String, PagePath)> {
-        let (md, path) = self.route_page_inner(pdf, index, work_dir, assets)?;
+        hooks: &ProgressHooks<'_>,
+    ) -> Result<RoutedPage> {
+        let mut routed = self.route_page_inner(pdf, index, work_dir, assets, hooks)?;
         // Pattern-based section-heading promotion runs on every mode's output
         // (font heuristics miss numbered sections in all of them).
-        let md = if self.config.text.promote_headings {
-            promote_headings(&md)
-        } else {
-            md
-        };
+        if self.config.text.promote_headings {
+            routed.apply_promote_headings();
+        }
         // Code-block detection is a pure char scan — no ONNX needed. It only
         // appends to the page the path above produced, so the path is kept.
         if self.config.text.detect_code_blocks {
-            let mut md = md;
-            for block in wrap_code_blocks(pdf, index) {
-                md.push_str("\n\n");
-                md.push_str(&block);
-            }
-            return Ok((md, path));
+            let blocks = wrap_code_blocks(pdf, index);
+            routed.append_code_blocks(blocks);
         }
-        Ok((md, path))
+        Ok(routed)
     }
 
     /// Body of [`Self::route_page`]: pick the page's converter path.
@@ -1977,11 +2709,12 @@ impl HybridConverter {
         index: usize,
         work_dir: &Path,
         assets: &[EmbeddedAsset],
-    ) -> Result<(String, PagePath)> {
+        hooks: &ProgressHooks<'_>,
+    ) -> Result<RoutedPage> {
         let structured = self.structured_math_for_page(pdf, index);
         if !self.config.routing.use_onnx || self.config.routing.routing_mode == RoutingMode::Never {
             let md = self.fast_markdown_placed(pdf, index, work_dir, assets)?;
-            return Ok((
+            return Ok(RoutedPage::text(
                 self.merge_structured_math(pdf, index, md, &structured),
                 PagePath::Fast,
             ));
@@ -1989,14 +2722,21 @@ impl HybridConverter {
 
         if self.config.routing.routing_mode == RoutingMode::Surgical {
             if is_scanned(pdf, index, self.config.text.scanned_text_threshold) {
-                self.engine.ensure_models()?;
-                match self.full_structure_page_markdown(pdf, index, work_dir, assets, &structured) {
-                    Ok(Some(md)) if !md.trim().is_empty() => {
+                self.begin_models_phase(hooks);
+                let loaded = self.engine.ensure_models();
+                self.finish_models_phase(hooks, loaded.is_ok());
+                loaded?;
+                match self.full_structure_page_markdown(
+                    pdf,
+                    index,
+                    work_dir,
+                    assets,
+                    &structured,
+                    hooks,
+                ) {
+                    Ok(Some(page)) if !page.markdown.trim().is_empty() => {
                         info!("page {}: scanned → ONNX layout+OCR", index + 1);
-                        return Ok((
-                            self.merge_structured_math(pdf, index, md, &structured),
-                            PagePath::FullStructure,
-                        ));
+                        return Ok(self.routed_full_page(pdf, index, page, &structured));
                     }
                     Err(e) => {
                         warn!(
@@ -2013,14 +2753,14 @@ impl HybridConverter {
                     _ => {}
                 }
                 let md = self.fast_markdown_placed(pdf, index, work_dir, assets)?;
-                return Ok((
+                return Ok(RoutedPage::text(
                     self.merge_structured_math(pdf, index, md, &structured),
                     PagePath::Fast,
                 ));
             }
-            let md = self.surgical_page_markdown(pdf, index, work_dir, &structured)?;
+            let md = self.surgical_page_markdown(pdf, index, work_dir, &structured, hooks)?;
             let md = interleave_images(pdf, index, &self.config.render, &md, work_dir, assets);
-            return Ok((
+            return Ok(RoutedPage::text(
                 self.merge_structured_math(pdf, index, md, &structured),
                 PagePath::Surgical,
             ));
@@ -2028,13 +2768,12 @@ impl HybridConverter {
 
         // AUTO / ALWAYS
         if needs_onnx(pdf, index, &self.config) {
-            match self.full_structure_page_markdown(pdf, index, work_dir, assets, &structured) {
-                Ok(Some(md)) if !md.trim().is_empty() => {
+            let full =
+                self.full_structure_page_markdown(pdf, index, work_dir, assets, &structured, hooks);
+            match full {
+                Ok(Some(page)) if !page.markdown.trim().is_empty() => {
                     info!("page {} → ONNX layout+OCR", index + 1);
-                    return Ok((
-                        self.merge_structured_math(pdf, index, md, &structured),
-                        PagePath::FullStructure,
-                    ));
+                    return Ok(self.routed_full_page(pdf, index, page, &structured));
                 }
                 Err(e) => {
                     warn!(
@@ -2053,10 +2792,45 @@ impl HybridConverter {
         }
 
         let md = self.fast_markdown_placed(pdf, index, work_dir, assets)?;
-        Ok((
+        Ok(RoutedPage::text(
             self.merge_structured_math(pdf, index, md, &structured),
             PagePath::Fast,
         ))
+    }
+
+    /// Combine a successful full-structure page with structured-math merging
+    /// and the matching IR representation (typed nodes when region dispatch
+    /// produced them, otherwise a `PageText` fallback).
+    fn routed_full_page(
+        &self,
+        pdf: &mut dyn PdfSource,
+        index: usize,
+        page: FullStructurePage,
+        structured: &[MathSpan],
+    ) -> RoutedPage {
+        let (replacements, unplaced) = self.structured_math_ops(pdf, index, structured);
+        let markdown = apply_structured_math(page.markdown, &replacements, &unplaced);
+        if let Some(nodes) = page.nodes.filter(|nodes| !nodes.is_empty()) {
+            let math_splices = replacements
+                .into_iter()
+                .map(|(needle, replacement)| MathSplice {
+                    needle,
+                    replacement,
+                })
+                .collect();
+            return RoutedPage {
+                markdown,
+                path: PagePath::FullStructure,
+                ir: PageIr::Typed {
+                    nodes,
+                    math_splices,
+                    unplaced_math: unplaced,
+                    promote_headings: false,
+                    code_blocks: Vec::new(),
+                },
+            };
+        }
+        RoutedPage::text(markdown, PagePath::FullStructure)
     }
 
     fn structured_math_for_page(&mut self, pdf: &mut dyn PdfSource, index: usize) -> Vec<MathSpan> {
@@ -2144,6 +2918,19 @@ impl HybridConverter {
         markdown: String,
         spans: &[MathSpan],
     ) -> String {
+        let (replacements, unplaced) = self.structured_math_ops(pdf, index, spans);
+        apply_structured_math(markdown, &replacements, &unplaced)
+    }
+
+    /// Collect structured-math replacement pairs and unplaced fallback blocks
+    /// without mutating the page Markdown (shared by the String path and the
+    /// typed IR path).
+    fn structured_math_ops(
+        &self,
+        pdf: &mut dyn PdfSource,
+        index: usize,
+        spans: &[MathSpan],
+    ) -> (Vec<(String, String)>, Vec<String>) {
         let mut replacements = Vec::new();
         let mut unplaced = Vec::new();
         for span in spans {
@@ -2167,14 +2954,7 @@ impl HybridConverter {
                 unplaced.push(block);
             }
         }
-        let mut merged = splice(&markdown, &replacements);
-        if !unplaced.is_empty() {
-            if !merged.trim().is_empty() {
-                merged.push_str("\n\n");
-            }
-            merged.push_str(&unplaced.join("\n\n"));
-        }
-        merged
+        (replacements, unplaced)
     }
 
     fn suppress_structured_ocr_boxes(&mut self, boxes: &mut Vec<Rect>, spans: &[MathSpan]) {
@@ -2182,9 +2962,9 @@ impl HybridConverter {
         boxes.retain(|bbox| {
             !spans.iter().any(|span| {
                 span.origin != MathOrigin::AltDescription
-                    && span.bbox.map_or(false, |math_bbox| {
-                        overlap_of_smaller_rect(bbox, &math_bbox) >= 0.35
-                    })
+                    && span
+                        .bbox
+                        .is_some_and(|math_bbox| overlap_of_smaller_rect(bbox, &math_bbox) >= 0.35)
             })
         });
         self.math_source_report.suppressed_ocr_spans += before.saturating_sub(boxes.len());
@@ -2219,30 +2999,82 @@ impl HybridConverter {
     // SURGICAL pipeline
     // ==================================================================
 
+    /// Surgical page: fast text layer + formula crops → TexTeller → splice.
+    ///
+    /// The stages are [`Stage::SurgicalTextLayer`],
+    /// [`Stage::SurgicalFormulaBoxes`], [`Stage::SurgicalCrops`],
+    /// [`Stage::SurgicalRecognize`] and [`Stage::SurgicalSplice`], each
+    /// measured into [`ConversionReport::stage_timings`]. State travels in a
+    /// [`SurgicalWork`]; the two "nothing to do, keep the fast text" exits are
+    /// where they were before the split.
     fn surgical_page_markdown(
         &mut self,
         pdf: &mut dyn PdfSource,
         index: usize,
         work_dir: &Path,
         structured: &[MathSpan],
+        hooks: &ProgressHooks<'_>,
     ) -> Result<String> {
-        let fast_md = fast_page_markdown(pdf, index)?;
+        let fast_md = self.timed(Stage::SurgicalTextLayer, |_| {
+            fast_page_markdown(&mut *pdf, index)
+        })?;
+        let mut work = SurgicalWork {
+            fast_md,
+            boxes: Vec::new(),
+            dpi: self.config.render.formula_dpi,
+            line_height: 0.0,
+            clusters: Vec::new(),
+            crops: Vec::new(),
+        };
+        self.timed(Stage::SurgicalFormulaBoxes, |s| {
+            s.surgical_formula_boxes(&mut *pdf, index, structured, hooks, &mut work)
+        });
+        if work.boxes.is_empty() {
+            return Ok(work.fast_md);
+        }
+        if !self.timed(Stage::SurgicalCrops, |s| {
+            s.surgical_crops(&mut *pdf, index, work_dir, &mut work)
+        })? {
+            return Ok(work.fast_md);
+        }
+        let replacements = self.timed(Stage::SurgicalRecognize, |s| {
+            s.surgical_recognize(&mut *pdf, index, hooks, &work)
+        })?;
+        Ok(self.timed(Stage::SurgicalSplice, |_| {
+            splice(&work.fast_md, &replacements)
+        }))
+    }
 
-        let mut boxes = math_boxes_from_chars(
+    /// [`Stage::SurgicalFormulaBoxes`]: math-font boxes from the text layer,
+    /// with the layout model as fallback, minus what tagged math covers.
+    ///
+    /// Empty `work.boxes` is the "no formula on this page" exit; the caller
+    /// keeps the fast text.
+    fn surgical_formula_boxes(
+        &mut self,
+        pdf: &mut dyn PdfSource,
+        index: usize,
+        structured: &[MathSpan],
+        hooks: &ProgressHooks<'_>,
+        work: &mut SurgicalWork,
+    ) {
+        work.boxes = math_boxes_from_chars(
             pdf,
             index,
             self.config.text.min_formula_math_chars,
             1.5,
             1.5,
         );
-        if boxes.is_empty() && self.config.text.formula_layout_fallback {
+        if work.boxes.is_empty() && self.config.text.formula_layout_fallback {
             // P2 fallback: use RapidLayout to find equations when text-layer
             // has no math fonts (Word/InDesign/OCR output).
-            let dpi = self.config.render.formula_dpi;
-            if let Ok(img) = render_page_image(pdf, index, dpi) {
-                let scale = dpi as f32 / 72.0;
-                if let Ok(regions) = self.engine.layout_regions(&img) {
-                    boxes = regions
+            if let Ok(img) = render_page_image(pdf, index, work.dpi) {
+                let scale = work.dpi as f32 / 72.0;
+                self.begin_models_phase(hooks);
+                let regions = self.engine.layout_regions(&img);
+                self.finish_models_phase(hooks, regions.is_ok());
+                if let Ok(regions) = regions {
+                    work.boxes = regions
                         .into_iter()
                         .filter(|r| {
                             MATH_LAYOUT_LABELS
@@ -2261,60 +3093,79 @@ impl HybridConverter {
                 }
             }
         }
-        self.suppress_structured_ocr_boxes(&mut boxes, structured);
-        if boxes.is_empty() {
-            return Ok(fast_md);
-        }
+        self.suppress_structured_ocr_boxes(&mut work.boxes, structured);
+    }
 
-        let dpi = self.config.render.formula_dpi;
+    /// [`Stage::SurgicalCrops`]: render the page, cluster the boxes and write
+    /// one crop per cluster.
+    ///
+    /// `Ok(false)` is the "nothing croppable" exit: the caller keeps the fast
+    /// text and no model ran.
+    fn surgical_crops(
+        &mut self,
+        pdf: &mut dyn PdfSource,
+        index: usize,
+        work_dir: &Path,
+        work: &mut SurgicalWork,
+    ) -> Result<bool> {
+        let dpi = work.dpi;
         let img = render_page_image(pdf, index, dpi)?;
         let media = page_media_box(pdf, index)?;
         let page_h = media[3];
 
-        let line_height = estimate_line_height(pdf, index, page_h);
+        work.line_height = estimate_line_height(pdf, index, page_h);
 
         // Fewer, better crops: the tight char gaps above (1.5x) fragment
         // more than the full-structure path, so cluster same-line/stacked
         // fragments (see `cluster_math_boxes`) — each cluster costs one
         // decode, positioned at its first member's needle.
-        let chars = pdf.chars(index).unwrap_or_default();
-        let mut chars = chars;
+        let mut chars = pdf.chars(index).unwrap_or_default();
         flip_chars_topdown(&mut chars, page_h);
-        let clusters = cluster_math_boxes(&boxes, &chars, line_height);
+        work.clusters = cluster_math_boxes(&work.boxes, &chars, work.line_height);
 
         // Crop + OCR each cluster
-        let mut crops: Vec<(usize, PathBuf)> = Vec::new();
-        for (j, cluster) in clusters.iter().enumerate() {
+        for (j, cluster) in work.clusters.iter().enumerate() {
             if let Some(crop) =
                 crop_image(&img, cluster.bounds, dpi, self.config.text.formula_pad_pts)
+                && crop.width() >= 4
+                && crop.height() >= 4
             {
-                if crop.width() >= 4 && crop.height() >= 4 {
-                    let p = work_dir.join(format!("_formula_p{}_{}.png", index, j));
-                    if crop.save(&p).is_ok() {
-                        crops.push((j, p));
-                    }
+                let p = work_dir.join(format!("_formula_p{}_{}.png", index, j));
+                if crop.save(&p).is_ok() {
+                    work.crops.push((j, p));
                 }
             }
         }
-        if crops.is_empty() {
-            return Ok(fast_md);
-        }
+        Ok(!work.crops.is_empty())
+    }
 
+    /// [`Stage::SurgicalRecognize`]: one TexTeller decode per crop, and the
+    /// needle/replacement pairs that carry the result into the text layer.
+    fn surgical_recognize(
+        &mut self,
+        pdf: &mut dyn PdfSource,
+        index: usize,
+        hooks: &ProgressHooks<'_>,
+        work: &SurgicalWork,
+    ) -> Result<Vec<(String, String)>> {
         info!(
             "page {}: {} formula cluster(s) → OCR ({} boxes)",
             index + 1,
-            crops.len(),
-            boxes.len(),
+            work.crops.len(),
+            work.boxes.len(),
         );
 
         let mut replacements: Vec<(String, String)> = Vec::new();
-        for (j, crop_path) in &crops {
-            if let Some(latex) = self.engine.recognize_formula(crop_path)? {
+        self.begin_models_phase(hooks);
+        for (j, crop_path) in &work.crops {
+            let latex = self.engine.recognize_formula(crop_path);
+            self.finish_models_phase(hooks, latex.is_ok());
+            if let Some(latex) = latex? {
                 let Some(latex) = sanitize_ocr_latex(&self.config, &latex) else {
                     continue;
                 };
-                let cluster = &clusters[*j];
-                let display = cluster.bounds.height > 1.6 * line_height
+                let cluster = &work.clusters[*j];
+                let display = cluster.bounds.height > 1.6 * work.line_height
                     || cluster.bounds.width > self.config.text.formula_inline_max_width_pts as f32;
                 let wrapped = if display {
                     format!("$$\n{}\n$$", latex)
@@ -2332,8 +3183,7 @@ impl HybridConverter {
                 }
             }
         }
-
-        Ok(splice(&fast_md, &replacements))
+        Ok(replacements)
     }
 
     // ==================================================================
@@ -2351,6 +3201,43 @@ impl HybridConverter {
             .join(&self.config.render.image_output_dir)
             .join(format!("p{}", index));
         pdf.extract_image_files(index, &out_dir, "img")
+    }
+
+    /// Whether this run's ONNX work still has a session to open.
+    ///
+    /// Sessions are lazy, so this is the honest "will a load actually happen"
+    /// question at the moment a page takes the heavy path: the slots the
+    /// routing mode uses, minus what this converter already holds.
+    fn models_pending(&self) -> bool {
+        let loaded = self.engine.loaded();
+        match self.config.routing.routing_mode {
+            RoutingMode::Never => false,
+            RoutingMode::Surgical => {
+                !loaded.formula || (self.config.text.formula_layout_fallback && !loaded.layout)
+            }
+            RoutingMode::Auto | RoutingMode::Always => {
+                !loaded.formula || !loaded.layout || !loaded.ocr
+            }
+        }
+    }
+
+    /// Open the run's [`Phase::LoadModels`] pair if this page's ONNX work is
+    /// about to load a session for the first time.
+    fn begin_models_phase(&mut self, hooks: &ProgressHooks<'_>) {
+        if self.models_phase == ModelsPhase::Pending && self.models_pending() {
+            self.models_phase = ModelsPhase::Started;
+            emit_phase(hooks, Phase::LoadModels, PhaseEvent::Started);
+        }
+    }
+
+    /// Close the pair once a load has landed, so a run that loads nothing
+    /// emits no `LoadModels` event at all and a failed load emits no
+    /// `Completed`.
+    fn finish_models_phase(&mut self, hooks: &ProgressHooks<'_>, load_ok: bool) {
+        if load_ok && self.models_phase == ModelsPhase::Started && self.engine.loaded().any() {
+            self.models_phase = ModelsPhase::Done;
+            emit_phase(hooks, Phase::LoadModels, PhaseEvent::Completed);
+        }
     }
 
     /// Convert an Office document to markdown via office_oxide.
@@ -2374,19 +3261,42 @@ impl HybridConverter {
     /// Pictures stage into `<work_dir>/<image_output_dir>/office/` and links
     /// rewrite to those relative paths, so the ingest pipeline's
     /// `stage_images` pass promotes them to `okf-asset://` like PDF figures.
-    fn convert_office_staged(&self, path: &Path, work_dir: &Path) -> Result<String> {
+    /// Parsing is [`Phase::Source`]; the staging is [`Phase::Assemble`].
+    fn convert_office_staged(
+        &self,
+        path: &Path,
+        format: InputFormat,
+        work_dir: &Path,
+        hooks: &ProgressHooks<'_>,
+    ) -> Result<String> {
         use office_oxide::Document;
+        emit_phase(hooks, Phase::Source, PhaseEvent::Started);
         let doc =
             Document::open(path).map_err(|e| BobineError::OfficeOxide(format!("open: {e}")))?;
         let md = doc.to_markdown();
+        emit_phase(hooks, Phase::Source, PhaseEvent::Completed);
+
+        emit_phase(hooks, Phase::Assemble, PhaseEvent::Started);
+        let md = self.stage_office_images(path, format, work_dir, &doc, md)?;
+        emit_phase(hooks, Phase::Assemble, PhaseEvent::Completed);
+        Ok(md)
+    }
+
+    /// The [`Phase::Assemble`] half of [`Self::convert_office_staged`]:
+    /// collect the package pictures, write them beside the markdown and
+    /// rewrite the links. No-op when `render.extract_images` is off.
+    fn stage_office_images(
+        &self,
+        path: &Path,
+        format: InputFormat,
+        work_dir: &Path,
+        doc: &office_oxide::Document,
+        md: String,
+    ) -> Result<String> {
         if !self.config.render.extract_images {
             return Ok(md);
         }
-        if path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("pptx"))
-        {
+        if format == InputFormat::Pptx {
             let pptx = office_oxide::pptx::PptxDocument::open(path)
                 .map_err(|e| BobineError::OfficeOxide(format!("open pptx images: {e}")))?;
             let slides = crate::office_images::collect_pptx_slide_images(&pptx);
@@ -2426,7 +3336,7 @@ impl HybridConverter {
 // Free functions
 // ======================================================================
 
-/// Append a gallery of UNREFERENCED embedded images at the end of the page.
+/// Pick the gallery of UNREFERENCED embedded images for a page.
 ///
 /// Unlike the previous all-or-nothing rule (any `![` suppressed the whole
 /// gallery, losing figures that the layout model missed), each asset is now
@@ -2434,13 +3344,16 @@ impl HybridConverter {
 /// decoration-sized placements (below `min_figure_area_pts`) are dropped.
 /// Assets without a known bbox cannot be size-judged and stay candidates —
 /// they may be content the source could not localize.
-fn maybe_append_gallery(
-    md: String,
+///
+/// Returns the image sources in order; the Markdown projection and the IR
+/// record both use them.
+fn gallery_sources(
+    md: &str,
     assets: &[EmbeddedAsset],
     render: &crate::config::RenderOpts,
     work_dir: &Path,
-) -> String {
-    let mut gallery = String::new();
+) -> Vec<String> {
+    let mut sources = Vec::new();
     for a in assets {
         // Inline references take two shapes: plain links carry the
         // rel path, embed-mode spans carry the deterministic data URI
@@ -2454,18 +3367,26 @@ fn maybe_append_gallery(
         if referenced {
             continue; // already referenced inline by figure branch / interleave
         }
-        if let Some(b) = a.bbox_pts {
-            if f64::from(b.width) * f64::from(b.height) < 100.0 {
-                continue; // decoration (logo/rule/bullet)
-            }
+        if let Some(b) = a.bbox_pts
+            && f64::from(b.width) * f64::from(b.height) < 100.0
+        {
+            continue; // decoration (logo/rule/bullet)
         }
+        sources.push(src);
+    }
+    sources
+}
+
+/// Append the IR's gallery sources to a page as `![](src)` lines.
+fn append_gallery_markdown(md: String, sources: &[String]) -> String {
+    if sources.is_empty() {
+        return md;
+    }
+    let mut gallery = String::new();
+    for src in sources {
         gallery.push_str(&format!("![]({src})\n"));
     }
-    if gallery.is_empty() {
-        md
-    } else {
-        format!("{}\n\n{}", md, gallery)
-    }
+    format!("{}\n\n{}", md, gallery)
 }
 
 // ======================================================================
@@ -2533,7 +3454,7 @@ fn caption_alt(text: &str, max_chars: usize) -> Option<String> {
     // a supplementary tag ("S1"), or nothing but punctuation.
     // (`rest` is non-empty per the check above; `map_or` avoids an unwrap
     // on untrusted caption text.)
-    if !rest.chars().next().map_or(false, |c| c.is_ascii_digit())
+    if !rest.chars().next().is_some_and(|c| c.is_ascii_digit())
         && !rest.chars().any(|c| c.is_ascii_alphanumeric())
     {
         return None;
@@ -2562,7 +3483,7 @@ fn caption_alt(text: &str, max_chars: usize) -> Option<String> {
 /// **Stacks**") to markdown headings. Applied to every mode's output —
 /// pdf_oxide's `detect_headings` only catches display titles, and DocLayout's
 /// single `title` class gives no hierarchy.
-fn promote_headings(md: &str) -> String {
+pub(crate) fn promote_headings(md: &str) -> String {
     let mut out: Vec<String> = Vec::new();
     let mut in_fence = false;
     for line in md.split('\n') {
@@ -2572,11 +3493,9 @@ fn promote_headings(md: &str) -> String {
             out.push(line.to_string());
             continue;
         }
-        if !in_fence {
-            if let Some(h) = promote_heading_line(t) {
-                out.push(h);
-                continue;
-            }
+        if !in_fence && let Some(h) = promote_heading_line(t) {
+            out.push(h);
+            continue;
         }
         out.push(line.to_string());
     }
@@ -2667,12 +3586,12 @@ fn split_section_prefix(s: &str) -> Option<(usize, &str, bool)> {
     }
     // Single capital letter.
     let c = b[0] as char;
-    if c.is_ascii_uppercase() {
-        if let Some(after_dot) = s[1..].strip_prefix(". ") {
-            let rest = after_dot.trim();
-            if !rest.is_empty() {
-                return Some((3, rest, false));
-            }
+    if c.is_ascii_uppercase()
+        && let Some(after_dot) = s[1..].strip_prefix(". ")
+    {
+        let rest = after_dot.trim();
+        if !rest.is_empty() {
+            return Some((3, rest, false));
         }
     }
     None
@@ -2689,7 +3608,7 @@ fn short_title_like(rest: &str) -> bool {
         return false;
     }
     let starts_capital = match rest.split_whitespace().next() {
-        Some(w) => w.chars().next().map_or(false, |c| c.is_uppercase()),
+        Some(w) => w.chars().next().is_some_and(|c| c.is_uppercase()),
         None => false,
     };
     starts_capital && rest.split_whitespace().count() <= 8
@@ -2745,7 +3664,7 @@ fn bold_dominant(line: &str) -> bool {
 /// Document-level title promotion: if the very first content block is a short
 /// non-sentence line, make it the `#` title; otherwise promote the first
 /// heading found near the top of the document to level 1.
-fn promote_document_title(md: &str) -> String {
+pub(crate) fn promote_document_title(md: &str) -> String {
     let lines: Vec<&str> = md.split('\n').collect();
     let is_content = |l: &str| {
         let t = l.trim();
@@ -2871,7 +3790,7 @@ fn nearby_caption_text(
                 fig.y - (cr.y + cr.height) // caption above figure
             }
         };
-        if gap <= max_gap_pts && best.map_or(true, |(bg, _)| gap < bg) {
+        if gap <= max_gap_pts && best.is_none_or(|(bg, _)| gap < bg) {
             best = Some((gap, j));
         }
     }
@@ -2957,14 +3876,14 @@ fn interleave_images(
         let hi = (li + 2).min(lines.len());
         let mut alt: Option<String> = None;
         let mut best_dist = f32::INFINITY;
-        for j in lo..hi {
-            let Some(c) = caption_alt(&lines[j].2, 120) else {
+        for line in &lines[lo..hi] {
+            let Some(c) = caption_alt(&line.2, 120) else {
                 continue;
             };
-            let dist = if lines[j].0 >= bottom {
-                lines[j].0 - bottom
+            let dist = if line.0 >= bottom {
+                line.0 - bottom
             } else {
-                bottom - lines[j].1
+                bottom - line.1
             };
             if dist < best_dist {
                 best_dist = dist;
@@ -3002,16 +3921,13 @@ fn interleave_images(
                 break;
             }
         }
-        match hit {
-            Some((pos, matched_len)) => {
-                // Original byte offset of the match start, snapped to the
-                // beginning of its markdown line.
-                let orig = offsets.get(pos).copied().unwrap_or(0);
-                let line_start = md[..orig].rfind('\n').map_or(0, |p| p + 1);
-                insertions.push((line_start, link));
-                cursor = pos + matched_len;
-            }
-            None => {} // unmatchable line — gallery fallback handles it
+        if let Some((pos, matched_len)) = hit {
+            // Original byte offset of the match start, snapped to the
+            // beginning of its markdown line.
+            let orig = offsets.get(pos).copied().unwrap_or(0);
+            let line_start = md[..orig].rfind('\n').map_or(0, |p| p + 1);
+            insertions.push((line_start, link));
+            cursor = pos + matched_len;
         }
     }
 
@@ -3358,7 +4274,7 @@ fn best_embedded_match(
             continue;
         }
         let cov = inter / area;
-        if cov >= min_coverage && best.map_or(true, |(bv, _)| cov > bv) {
+        if cov >= min_coverage && best.is_none_or(|(bv, _)| cov > bv) {
             best = Some((cov, i));
         }
     }
@@ -3600,7 +4516,7 @@ fn ws_replace(md: &str, needle: &str, block: &str) -> Option<String> {
     })
 }
 
-fn splice(md: &str, replacements: &[(String, String)]) -> String {
+pub(crate) fn splice(md: &str, replacements: &[(String, String)]) -> String {
     let mut result = md.to_string();
     let mut leftovers: Vec<&str> = vec![];
     for (needle, block) in replacements {
@@ -3609,11 +4525,11 @@ fn splice(md: &str, replacements: &[(String, String)]) -> String {
             result = result.replacen(needle, block, 1);
             continue;
         }
-        if !needle.is_empty() {
-            if let Some(new) = ws_replace(&result, needle, block) {
-                result = new;
-                continue;
-            }
+        if !needle.is_empty()
+            && let Some(new) = ws_replace(&result, needle, block)
+        {
+            result = new;
+            continue;
         }
         leftovers.push(block);
     }
@@ -3624,15 +4540,20 @@ fn splice(md: &str, replacements: &[(String, String)]) -> String {
     result
 }
 
-/// True when `xml` parses and its root element is JATS `<article>`.
-///
-/// Shared with [`crate::pipeline::is_supported`], which admits `.xml`/`.jats`
-/// on content alone: a generic `<config>`/`<feed>` is not a document.
-pub(crate) fn looks_like_jats_article(xml: &str) -> bool {
-    roxmltree::Document::parse(xml)
-        .ok()
-        .map(|document| document.root_element().tag_name().name() == "article")
-        .unwrap_or(false)
+/// Apply structured-math replacements and append unplaced fallback blocks.
+fn apply_structured_math(
+    markdown: String,
+    replacements: &[(String, String)],
+    unplaced: &[String],
+) -> String {
+    let mut merged = splice(&markdown, replacements);
+    if !unplaced.is_empty() {
+        if !merged.trim().is_empty() {
+            merged.push_str("\n\n");
+        }
+        merged.push_str(&unplaced.join("\n\n"));
+    }
+    merged
 }
 
 fn math_origin_name(origin: MathOrigin) -> &'static str {
@@ -3765,6 +4686,15 @@ impl HybridConverter {
         Ok(GateAction::Fire { salvaged })
     }
 
+    /// Full-structure page: layout + OCR + per-region rendering.
+    ///
+    /// A sequence of stages (0.11.0), each measured into
+    /// [`ConversionReport::stage_timings`]: [`Stage::Prepare`],
+    /// [`Stage::StructuredMath`], [`Stage::Gate`], [`Stage::Layout`],
+    /// [`Stage::TablePrepass`], [`Stage::RegionDispatch`], and
+    /// [`Stage::Assemble`]. Page state travels in a [`PageWork`]; every early
+    /// exit (`Ok(None)`, gate fire, fast-path fallback) stays where it was
+    /// before the split, so the Markdown is unchanged.
     fn full_structure_page_markdown(
         &mut self,
         pdf: &mut dyn PdfSource,
@@ -3772,72 +4702,168 @@ impl HybridConverter {
         work_dir: &Path,
         assets: &[EmbeddedAsset],
         structured: &[MathSpan],
-    ) -> Result<Option<String>> {
+        hooks: &ProgressHooks<'_>,
+    ) -> Result<Option<FullStructurePage>> {
+        let Some(mut page) = self.timed(Stage::Prepare, |s| s.fs_prepare(&mut *pdf, index))? else {
+            return Ok(None);
+        };
+        self.timed(Stage::StructuredMath, |s| {
+            s.fs_structured_math(&mut *pdf, index, structured, &mut page)
+        })?;
+        match self.timed(Stage::Gate, |s| {
+            s.fs_gate(&mut *pdf, index, work_dir, assets, &mut page)
+        })? {
+            PageGate::Pass => {}
+            PageGate::Done(out) => return Ok(out),
+        }
+        if !self.timed(Stage::Layout, |s| s.fs_layout(hooks, &mut page))? {
+            return Ok(None);
+        }
+        self.timed(Stage::TablePrepass, |s| s.fs_table_prepass(&mut page));
+        self.timed(Stage::RegionDispatch, |s| {
+            s.fs_region_dispatch(&mut *pdf, work_dir, assets, &mut page)
+        })?;
+        self.timed(Stage::Assemble, |s| s.fs_assemble(&mut page))
+    }
+
+    /// Run one page stage and fold its wall-clock seconds into the run report.
+    ///
+    /// The clock covers the stage call itself, errors included: a stage that
+    /// opened a session and then failed did run, and the next page measures
+    /// again. Negligible against the ONNX work it wraps.
+    fn timed<T>(&mut self, stage: Stage, run: impl FnOnce(&mut Self) -> T) -> T {
+        let started = std::time::Instant::now();
+        let out = run(self);
+        self.last_report
+            .record_stage(stage, started.elapsed().as_secs_f64());
+        out
+    }
+
+    /// [`Stage::Prepare`]: render the page image, then read its media box.
+    ///
+    /// `Ok(None)` is the page's "no render, no page" exit.
+    fn fs_prepare(&mut self, pdf: &mut dyn PdfSource, index: usize) -> Result<Option<PageWork>> {
         let dpi = self.config.render.render_dpi;
         let img = match render_page_image(pdf, index, dpi) {
             Ok(i) => i,
             Err(_) => return Ok(None),
         };
         let media = page_media_box(pdf, index)?;
-        let page_h = media[3];
-        let scale = dpi as f32 / 72.0;
+        Ok(Some(PageWork {
+            page_index: index,
+            dpi,
+            scale: dpi as f32 / 72.0,
+            page_h: media[3],
+            img,
+            line_height: 0.0,
+            page_chars: Vec::new(),
+            page_math_boxes: Vec::new(),
+            sorted: Vec::new(),
+            region_lines: Vec::new(),
+            glyph_owner: Vec::new(),
+            potatr: PotatrPrepass::default(),
+            median_char_h: 0.0,
+            blocks: Vec::new(),
+            pending_nodes: Vec::new(),
+            ocr_claimed: Vec::new(),
+            dbg_blocks: false,
+        }))
+    }
 
-        // Text-layer math boxes (hybrid formula refinement). On born-digital
-        // pages these localize display equations far more precisely than the
-        // layout model, whose formula head only draws paragraph-sized blobs
-        // on dense math pages. Boxes are consumed by the first region that
-        // contains them so overlapping regions cannot emit duplicates.
-        // hgap 2.5: TeX \quad spacing inside display equations fragments runs
-        // at 1.5; vgap 0.9: never merge math from adjacent text lines.
-        let mut page_math_boxes = math_boxes_from_chars(
+    /// [`Stage::StructuredMath`]: structured/tagged math for the page.
+    ///
+    /// Text-layer math boxes (hybrid formula refinement). On born-digital
+    /// pages these localize display equations far more precisely than the
+    /// layout model, whose formula head only draws paragraph-sized blobs on
+    /// dense math pages. Boxes are consumed by the first region that contains
+    /// them so overlapping regions cannot emit duplicates.
+    /// hgap 2.5: TeX `\quad` spacing inside display equations fragments runs
+    /// at 1.5; vgap 0.9: never merge math from adjacent text lines.
+    ///
+    /// Boxes the tagged math already covers are dropped here (see
+    /// [`Self::suppress_structured_ocr_boxes`]).
+    fn fs_structured_math(
+        &mut self,
+        pdf: &mut dyn PdfSource,
+        index: usize,
+        structured: &[MathSpan],
+        page: &mut PageWork,
+    ) -> Result<()> {
+        page.page_math_boxes = math_boxes_from_chars(
             pdf,
             index,
             self.config.text.min_formula_math_chars,
             2.5,
             0.9,
         );
-        self.suppress_structured_ocr_boxes(&mut page_math_boxes, structured);
-        let line_height = estimate_line_height(pdf, index, page_h);
+        self.suppress_structured_ocr_boxes(&mut page.page_math_boxes, structured);
+        Ok(())
+    }
 
-        // One chars() pass for the whole page (glyph-exact region
-        // extraction below + the render-health gate). Chars arrive
-        // bottom-up (see `flip_chars_topdown`); regions, crops, and POTATR
-        // boxes are top-down, so flip before anything compares.
-        let mut page_chars = pdf.chars(index).unwrap_or_default();
-        flip_chars_topdown(&mut page_chars, page_h);
+    /// [`Stage::Gate`]: the page's text layer and line height, then the
+    /// render-health gate that judges them.
+    ///
+    /// One `chars()` pass for the whole page (glyph-exact region extraction
+    /// later + the render-health gate). Chars arrive bottom-up (see
+    /// [`flip_chars_topdown`]); regions, crops, and POTATR boxes are top-down,
+    /// so flip before anything compares.
+    ///
+    /// The gate (Option C, version-scoped to pdf_oxide < 0.3.79) judges
+    /// BEFORE the expensive arms: outcome-equivalent to checking after (a fire
+    /// discards everything anyway) but skips layout/table/TexTeller cost on
+    /// corrupt pages. On fire the page falls back to the fast path via
+    /// `Ok(None)` (suppression-first: math spans go with it); opt-in salvage
+    /// appends inline `$…$`.
+    fn fs_gate(
+        &mut self,
+        pdf: &mut dyn PdfSource,
+        index: usize,
+        work_dir: &Path,
+        assets: &[EmbeddedAsset],
+        page: &mut PageWork,
+    ) -> Result<PageGate> {
+        page.line_height = estimate_line_height(pdf, index, page.page_h);
+        page.page_chars = pdf.chars(index).unwrap_or_default();
+        flip_chars_topdown(&mut page.page_chars, page.page_h);
 
-        // Render-health gate (Option C, version-scoped to pdf_oxide <
-        // 0.3.79): judge BEFORE the expensive arms. Outcome-equivalent to
-        // checking after (a fire discards everything anyway) but skips
-        // layout/table/TexTeller cost on corrupt pages. On fire the page
-        // falls back to the fast path via `Ok(None)` (suppression-first:
-        // math spans go with it); opt-in salvage appends inline `$…$`.
-        match self.render_gate_check(
+        let action = self.render_gate_check(
             pdf,
             index,
-            &page_chars,
-            &img,
-            &page_math_boxes,
-            line_height,
-        )? {
-            GateAction::Pass => {}
-            GateAction::Fire { salvaged } => {
-                if salvaged.is_empty() {
-                    return Ok(None);
-                }
-                let mut fast = self.fast_markdown_placed(pdf, index, work_dir, assets)?;
-                for s in &salvaged {
-                    fast.push_str("\n\n");
-                    fast.push_str(s);
-                }
-                return Ok(Some(fast));
-            }
+            &page.page_chars,
+            &page.img,
+            &page.page_math_boxes,
+            page.line_height,
+        )?;
+        let salvaged = match action {
+            GateAction::Pass => return Ok(PageGate::Pass),
+            GateAction::Fire { salvaged } => salvaged,
+        };
+        if salvaged.is_empty() {
+            return Ok(PageGate::Done(None));
         }
+        let mut fast = self.fast_markdown_placed(pdf, index, work_dir, assets)?;
+        for s in &salvaged {
+            fast.push_str("\n\n");
+            fast.push_str(s);
+        }
+        Ok(PageGate::Done(Some(FullStructurePage {
+            markdown: fast,
+            nodes: None,
+        })))
+    }
 
+    /// [`Stage::Layout`]: layout analysis, reading order and glyph ownership.
+    ///
+    /// `Ok(false)` is the page's "layout found no region" exit (`Ok(None)`
+    /// before the split).
+    fn fs_layout(&mut self, hooks: &ProgressHooks<'_>, page: &mut PageWork) -> Result<bool> {
         // Layout analysis
-        let regions = self.engine.layout_regions(&img)?;
+        self.begin_models_phase(hooks);
+        let regions = self.engine.layout_regions(&page.img);
+        self.finish_models_phase(hooks, regions.is_ok());
+        let regions = regions?;
         if regions.is_empty() {
-            return Ok(None);
+            return Ok(false);
         }
 
         // Sort by reading order: top-to-bottom, left-to-right
@@ -3874,57 +4900,78 @@ impl HybridConverter {
         // `assign_glyph_owners` / `assign_region_lines` above for the
         // rationale). `owners` was removed: nothing ever read it.
         let (_claim_order, rank) = claim_ranks(&sorted);
-        let glyph_owner = assign_glyph_owners(&page_chars, &sorted, &rank, scale);
-        let mut region_lines = assign_region_lines(&page_chars, &glyph_owner, &rank, sorted.len());
+        page.glyph_owner = assign_glyph_owners(&page.page_chars, &sorted, &rank, page.scale);
+        page.region_lines =
+            assign_region_lines(&page.page_chars, &page.glyph_owner, &rank, sorted.len());
+        page.sorted = sorted;
+        Ok(true)
+    }
 
-        // POTATR page-level table pre-pass (P2, option A precedence).
-        // Claims table (+caption/footer) boxes up front when the backend
-        // selects POTATR and the page has words; suppressed layout regions
-        // are skipped in the dispatch loop below, each table's markdown
-        // emitted in place of its best-matching region. Unclaimed regions
-        // flow through the existing arms (SLANet fallback intact).
-        let potatr = potatr_prepass(
+    /// [`Stage::TablePrepass`]: POTATR page-level table pre-pass, plus the
+    /// caption-association distance budget dispatch needs.
+    ///
+    /// Claims table (+caption/footer) boxes up front when the backend selects
+    /// POTATR and the page has words; suppressed layout regions are skipped in
+    /// the dispatch stage, each table's markdown emitted in place of its
+    /// best-matching region. Unclaimed regions flow through the existing arms
+    /// (SLANet fallback intact).
+    fn fs_table_prepass(&mut self, page: &mut PageWork) {
+        page.potatr = potatr_prepass(
             &self.config,
             &mut self.engine,
-            &img,
-            &page_chars,
-            &sorted,
-            &glyph_owner,
-            scale,
-            index,
+            &page.img,
+            &page.page_chars,
+            &page.sorted,
+            &page.glyph_owner,
+            page.scale,
+            page.page_index,
         );
 
         // Median glyph height ≈ line height — used as the caption-association
         // distance budget.
-        let mut char_heights: Vec<f32> = page_chars.iter().map(|c| c.bbox.height).collect();
+        let mut char_heights: Vec<f32> = page.page_chars.iter().map(|c| c.bbox.height).collect();
         char_heights.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        let median_char_h = char_heights
+        page.median_char_h = char_heights
             .get(char_heights.len() / 2)
             .copied()
             .unwrap_or(11.0);
+    }
 
+    /// [`Stage::RegionDispatch`]: per-region handling — caption, table,
+    /// formula, figure, text — and seam repair for the lines no region took.
+    ///
+    /// The only stage that borrows `self` mutably on purpose: `engine` and
+    /// `math_source_report` are handed to the arms as separate mutable
+    /// handles, so a page's side effects stay visible in one place.
+    fn fs_region_dispatch(
+        &mut self,
+        pdf: &mut dyn PdfSource,
+        work_dir: &Path,
+        assets: &[EmbeddedAsset],
+        page: &mut PageWork,
+    ) -> Result<()> {
+        let index = page.page_index;
         // Shared immutable dispatch context (see `RegionCtx`); mutable
         // handles are passed per-arm so mutation stays visible.
         let ctx = RegionCtx {
             config: &self.config,
-            page_chars: &page_chars,
-            sorted: &sorted,
-            region_lines: &region_lines,
-            scale,
-            img: &img,
-            dpi,
+            page_chars: &page.page_chars,
+            sorted: &page.sorted,
+            region_lines: &page.region_lines,
+            scale: page.scale,
+            img: &page.img,
+            dpi: page.dpi,
             work_dir,
             page_index: index,
             assets,
-            median_char_h,
-            line_height,
+            median_char_h: page.median_char_h,
+            line_height: page.line_height,
         };
 
-        let mut blocks: Vec<String> = Vec::new();
-        let dbg_blocks = std::env::var("BOB_DEBUG_BLOCKS").is_ok();
-        // Areas already OCR'd by an earlier region's scanned-page fallback.
-        let mut ocr_claimed: Vec<Rect> = Vec::new();
-        for (ri, region) in sorted.iter().enumerate() {
+        page.dbg_blocks = std::env::var("BOB_DEBUG_BLOCKS").is_ok();
+        let dbg_blocks = page.dbg_blocks;
+        let potatr = &page.potatr;
+        for (ri, region) in page.sorted.iter().enumerate() {
             if dbg_blocks {
                 eprintln!(
                     "DBG p{} region[{}] {:?} prio={} eff_pieces={}",
@@ -3932,77 +4979,142 @@ impl HybridConverter {
                     ri,
                     region.label,
                     region_claim_priority(&region.label),
-                    region_lines[ri].len()
+                    page.region_lines[ri].len()
                 );
             }
+            // Convert layout coords (render pixels) → PDF points
+            let bbox = Rect::new(
+                region.x0 / page.scale,
+                region.y0 / page.scale,
+                (region.x1 - region.x0) / page.scale,
+                (region.y1 - region.y0) / page.scale,
+            );
             // POTATR-suppressed regions: emit anchored table markdown
             // instead (option A — POTATR wins its claim set), else skip.
             if potatr.suppressed[ri] {
                 for &ti in &potatr.anchors[ri] {
-                    blocks.push(potatr_table_markdown(&self.config, &potatr.tables[ti]));
+                    let md = potatr_table_markdown(&self.config, &potatr.tables[ti]);
+                    let item = Item::Table {
+                        markdown: md.clone(),
+                    };
+                    push_typed_block(
+                        &mut page.blocks,
+                        &mut page.pending_nodes,
+                        md,
+                        item,
+                        Some(bbox_from_rect(bbox)),
+                    );
                 }
                 continue;
             }
-            // Convert layout coords (render pixels) → PDF points
-            let bbox = Rect::new(
-                region.x0 / scale,
-                region.y0 / scale,
-                (region.x1 - region.x0) / scale,
-                (region.y1 - region.y0) / scale,
-            );
             let lab = region.label.to_lowercase();
-            if let Some(text) = caption_block(&page_chars, &region_lines[ri], &lab) {
-                blocks.push(text);
+            if let Some(text) = caption_block(&page.page_chars, &page.region_lines[ri], &lab) {
+                let item = Item::Caption {
+                    markdown: text.clone(),
+                };
+                push_typed_block(
+                    &mut page.blocks,
+                    &mut page.pending_nodes,
+                    text,
+                    item,
+                    Some(bbox_from_rect(bbox)),
+                );
                 continue;
             }
 
             if lab.contains("table") {
-                blocks.push(table_block(&ctx, pdf, &mut self.engine, ri, bbox));
+                let md = table_block(&ctx, pdf, &mut self.engine, ri, bbox);
+                let item = Item::Table {
+                    markdown: md.clone(),
+                };
+                push_typed_block(
+                    &mut page.blocks,
+                    &mut page.pending_nodes,
+                    md,
+                    item,
+                    Some(bbox_from_rect(bbox)),
+                );
             } else if MATH_LAYOUT_LABELS.iter().any(|k| lab.contains(k)) {
-                blocks.extend(math_blocks(
+                let blocks = math_blocks(
                     &ctx,
                     pdf,
                     &mut self.engine,
                     ri,
                     bbox,
-                    blocks.len(),
-                    &mut page_math_boxes,
+                    page.blocks.len(),
+                    &mut page.page_math_boxes,
                     &mut self.math_source_report.ocr_spans,
-                )?);
+                )?;
+                push_math_blocks(&mut page.blocks, &mut page.pending_nodes, blocks, bbox);
             } else if lab.contains("figure") || lab.contains("image") {
-                if let Some(link) = figure_block(&ctx, bbox, blocks.len()) {
-                    blocks.push(link);
+                if let Some(link) = figure_block(&ctx, bbox, page.blocks.len()) {
+                    let item = picture_item(link.clone());
+                    push_typed_block(
+                        &mut page.blocks,
+                        &mut page.pending_nodes,
+                        link,
+                        item,
+                        Some(bbox_from_rect(bbox)),
+                    );
                 }
-            } else if let Some(t) = text_block(&ctx, &mut self.engine, ri, &mut ocr_claimed) {
-                blocks.push(t);
+            } else if let Some(t) = text_block(&ctx, &mut self.engine, ri, &mut page.ocr_claimed) {
+                let item = Item::Text {
+                    markdown: t.clone(),
+                };
+                push_typed_block(
+                    &mut page.blocks,
+                    &mut page.pending_nodes,
+                    t,
+                    item,
+                    Some(bbox_from_rect(bbox)),
+                );
             }
         }
 
         // Seam repair (see `repair_seams`): homeless glyph lines are
         // appended; region-adopted lines rejoin `region_lines`.
         repair_seams(
-            &page_chars,
-            &sorted,
-            &glyph_owner,
-            &mut region_lines,
-            &mut blocks,
-            scale,
+            &page.page_chars,
+            &page.sorted,
+            &page.glyph_owner,
+            &mut page.region_lines,
+            &mut page.blocks,
+            &mut page.pending_nodes,
+            page.scale,
             index,
         );
+        Ok(())
+    }
 
+    /// [`Stage::Assemble`]: trailing POTATR tables, block join, final cleanup.
+    ///
+    /// `Ok(None)` is the "page produced nothing" exit, unchanged from before
+    /// the split.
+    fn fs_assemble(&self, page: &mut PageWork) -> Result<Option<FullStructurePage>> {
         // POTATR tables with no overlapping region (no anchor): appended
         // after seam repair. Should not happen when layout finds the table;
         // the fallback keeps tables lossless, not silent.
-        for &ti in &potatr.trailing {
-            blocks.push(potatr_table_markdown(&self.config, &potatr.tables[ti]));
+        for &ti in &page.potatr.trailing {
+            let md = potatr_table_markdown(&self.config, &page.potatr.tables[ti]);
+            let item = Item::Table {
+                markdown: md.clone(),
+            };
+            let bbox = potatr_table_bbox(&page.potatr.tables[ti], page.scale);
+            push_typed_block(
+                &mut page.blocks,
+                &mut page.pending_nodes,
+                md,
+                item,
+                Some(bbox),
+            );
         }
 
-        let md = blocks.join("\n\n");
-        if dbg_blocks {
-            for (bi, b) in blocks.iter().enumerate() {
+        let md = page.blocks.join("\n\n");
+        if page.dbg_blocks {
+            for (bi, b) in page.blocks.iter().enumerate() {
                 eprintln!(
                     "DBG p{} block[{}] {:?}...",
-                    index + 1,
+                    page.page_index + 1,
                     bi,
                     b.chars().take(60).collect::<String>()
                 );
@@ -4011,9 +5123,67 @@ impl HybridConverter {
         if md.trim().is_empty() {
             Ok(None)
         } else {
-            Ok(Some(md))
+            Ok(Some(FullStructurePage {
+                markdown: md,
+                nodes: Some(std::mem::take(&mut page.pending_nodes)),
+            }))
         }
     }
+}
+
+// ======================================================================
+// Full-structure page state
+// ======================================================================
+
+/// What one page carries between the full-structure stages.
+///
+/// Owns what a stage produces and the next one consumes, so the split does
+/// not thread a dozen parameters through seven functions. The stages fill it
+/// in the same order the single function used to, which is what keeps the
+/// Markdown byte-identical.
+struct PageWork {
+    page_index: usize,
+    dpi: u32,
+    /// Render pixels per PDF point.
+    scale: f32,
+    page_h: f32,
+    img: DynamicImage,
+    line_height: f32,
+    page_chars: Vec<SourceChar>,
+    page_math_boxes: Vec<Rect>,
+    sorted: Vec<LayoutRegion>,
+    region_lines: Vec<Vec<Vec<usize>>>,
+    glyph_owner: Vec<Option<usize>>,
+    potatr: PotatrPrepass,
+    median_char_h: f32,
+    blocks: Vec<String>,
+    /// Typed nodes corresponding one-to-one with `blocks`.
+    pending_nodes: Vec<NodeDraft>,
+    /// Areas already OCR'd by an earlier region's scanned-page fallback.
+    ocr_claimed: Vec<Rect>,
+    /// `BOB_DEBUG_BLOCKS` for this page, read once by the dispatch stage.
+    dbg_blocks: bool,
+}
+
+/// What the full-structure gate stage decided for the page.
+enum PageGate {
+    /// The gate passed (or is disabled/out of scope): run the heavy stages.
+    Pass,
+    /// The page ends here; the payload is what the page function returns.
+    Done(Option<FullStructurePage>),
+}
+
+/// What one page carries between the surgical stages.
+///
+/// `fast_md` is the text layer the formulas are spliced into; it is also the
+/// answer when no formula survives (`boxes` empty, no crop written).
+struct SurgicalWork {
+    fast_md: String,
+    boxes: Vec<Rect>,
+    dpi: u32,
+    line_height: f32,
+    clusters: Vec<MathCluster>,
+    crops: Vec<(usize, PathBuf)>,
 }
 
 // ======================================================================
@@ -4283,10 +5453,7 @@ mod tests {
             &temp_dir("never"),
         );
         let pages = std::cell::RefCell::new(0usize);
-        let hooks = ProgressHooks {
-            should_continue: Box::new(|| true),
-            on_page: Box::new(|_, _| *pages.borrow_mut() += 1),
-        };
+        let hooks = ProgressHooks::default().with_on_page(|_, _| *pages.borrow_mut() += 1);
         let out = conv
             .convert_pdf_source(&mut pdf, Path::new("/tmp"), &hooks)
             .unwrap();
@@ -4314,10 +5481,9 @@ mod tests {
             &temp_dir("cancel"),
         );
         let n = std::cell::Cell::new(0usize);
-        let hooks = ProgressHooks {
-            should_continue: Box::new(|| n.get() < 2), // stop before page 3
-            on_page: Box::new(|_, _| n.set(n.get() + 1)),
-        };
+        let hooks = ProgressHooks::default()
+            .with_should_continue(|| n.get() < 2) // stop before page 3
+            .with_on_page(|_, _| n.set(n.get() + 1));
         let out = conv
             .convert_pdf_source(&mut pdf, Path::new("/tmp"), &hooks)
             .unwrap();
@@ -4348,10 +5514,9 @@ mod tests {
             FakePage::from_text("third page words", "Helvetica"),
         ]);
         let n = std::cell::Cell::new(0usize);
-        let hooks = ProgressHooks {
-            should_continue: Box::new(|| n.get() < 1), // stop after page one
-            on_page: Box::new(|_, _| n.set(n.get() + 1)),
-        };
+        let hooks = ProgressHooks::default()
+            .with_should_continue(|| n.get() < 1) // stop after page one
+            .with_on_page(|_, _| n.set(n.get() + 1));
         conv.convert_pdf_source(&mut pdf, &temp_dir("page_count_work"), &hooks)
             .unwrap();
         assert_eq!(n.get(), 1);
@@ -4410,10 +5575,9 @@ mod tests {
             page_words("third page words"),
         ]);
         let n = std::cell::Cell::new(0usize);
-        let hooks = ProgressHooks {
-            should_continue: Box::new(|| n.get() < 1), // stop after page one
-            on_page: Box::new(|_, _| n.set(n.get() + 1)),
-        };
+        let hooks = ProgressHooks::default()
+            .with_should_continue(|| n.get() < 1) // stop after page one
+            .with_on_page(|_, _| n.set(n.get() + 1));
         conv.convert_pdf_source(&mut pdf, &temp_dir("report_cancel"), &hooks)
             .unwrap();
 
@@ -4432,6 +5596,115 @@ mod tests {
         );
     }
 
+    /// `never_config` plus a document timeout (`None` = no limit).
+    fn timeout_config(secs: Option<f64>) -> ConverterConfig {
+        never_config()
+            .with_runtime(crate::config::RuntimeOpts::default().with_document_timeout_secs(secs))
+    }
+
+    #[test]
+    fn report_marks_a_timed_out_run() {
+        // A budget this small has always passed by the time page one is
+        // reached; the per-page delay keeps the gap real instead of racing
+        // the clock.
+        let mut conv = HybridConverter::new(timeout_config(Some(1e-9)), &temp_dir("timeout_cache"));
+        let mut pdf = FakePdf::new(vec![
+            page_words("first page words"),
+            page_words("second page words"),
+            page_words("third page words"),
+        ])
+        .with_page_delay(std::time::Duration::from_millis(2));
+        let md = conv
+            .convert_pdf_source(&mut pdf, &temp_dir("timeout"), &ProgressHooks::default())
+            .unwrap();
+
+        let report = conv.last_report();
+        assert_eq!(report.status, RunStatus::PartialSuccess, "not cancelled");
+        assert_eq!(report.pages_total, 3);
+        assert!(report.pages_done < 3, "the run stopped early: {report:?}");
+        assert!(
+            !md.contains("third page words"),
+            "no page after the stop: {md}"
+        );
+        assert_eq!(report.issues.len(), 1, "{:?}", report.issues);
+        assert_eq!(report.issues[0].kind, IssueKind::Timeout);
+        assert_eq!(report.issues[0].page, report.pages_done);
+        assert!(
+            report.issues[0].message.contains("document timeout of"),
+            "{}",
+            report.issues[0].message
+        );
+        assert!(
+            report.issues[0]
+                .message
+                .contains(&format!("page {} of 3", report.pages_done + 1)),
+            "{}",
+            report.issues[0].message
+        );
+    }
+
+    #[test]
+    fn deadline_passes_only_after_the_budget() {
+        // The between-pages check in isolation, so the boundary does not
+        // depend on how fast the fake pages are.
+        let mut conv =
+            HybridConverter::new(timeout_config(Some(0.05)), &temp_dir("deadline_cache"));
+        let recent = std::time::Instant::now();
+        assert!(!conv.deadline_passed(recent, 0, 2));
+        assert_eq!(conv.last_report().status, RunStatus::Success);
+        assert!(conv.last_report().issues.is_empty());
+
+        let stale = std::time::Instant::now() - std::time::Duration::from_millis(60);
+        assert!(conv.deadline_passed(stale, 1, 2));
+        assert_eq!(conv.last_report().status, RunStatus::PartialSuccess);
+        assert_eq!(conv.last_report().issues.len(), 1);
+        assert_eq!(conv.last_report().issues[0].kind, IssueKind::Timeout);
+        assert_eq!(conv.last_report().issues[0].page, 1);
+    }
+
+    #[test]
+    fn no_document_timeout_converts_every_page() {
+        let mut conv = HybridConverter::new(timeout_config(None), &temp_dir("no_timeout_cache"));
+        let mut pdf = FakePdf::new(vec![
+            page_words("first page words"),
+            page_words("second page words"),
+            page_words("third page words"),
+        ])
+        .with_page_delay(std::time::Duration::from_millis(2));
+        let md = conv
+            .convert_pdf_source(&mut pdf, &temp_dir("no_timeout"), &ProgressHooks::default())
+            .unwrap();
+
+        let report = conv.last_report();
+        assert_eq!(report.status, RunStatus::Success);
+        assert_eq!(report.pages_done, 3);
+        assert!(report.issues.is_empty(), "{:?}", report.issues);
+        assert!(md.contains("third page words"), "{md}");
+    }
+
+    #[test]
+    fn a_cancel_hook_still_wins_over_a_document_timeout() {
+        // Both apply on page 0: the caller's hook runs first, so the run is
+        // `Cancelled`, never `PartialSuccess` with a timeout issue.
+        let mut conv = HybridConverter::new(
+            timeout_config(Some(1e-9)),
+            &temp_dir("timeout_cancel_cache"),
+        );
+        let mut pdf = FakePdf::new(vec![
+            page_words("first page words"),
+            page_words("second page words"),
+        ]);
+        let hooks = ProgressHooks::default().with_should_continue(|| false);
+        conv.convert_pdf_source(&mut pdf, &temp_dir("timeout_cancel"), &hooks)
+            .unwrap();
+
+        let report = conv.last_report();
+        assert_eq!(report.status, RunStatus::Cancelled);
+        assert_eq!(report.issues.len(), 1, "{:?}", report.issues);
+        assert_eq!(report.issues[0].kind, IssueKind::Cancelled);
+        assert_eq!(report.issues[0].page, 0);
+    }
+
     #[test]
     fn report_resets_between_runs() {
         // A warm converter describes its most recent document only.
@@ -4443,10 +5716,9 @@ mod tests {
             page_words("second page words"),
         ]);
         let n = std::cell::Cell::new(0usize);
-        let hooks = ProgressHooks {
-            should_continue: Box::new(|| n.get() < 1),
-            on_page: Box::new(|_, _| n.set(n.get() + 1)),
-        };
+        let hooks = ProgressHooks::default()
+            .with_should_continue(|| n.get() < 1)
+            .with_on_page(|_, _| n.set(n.get() + 1));
         conv.convert_pdf_source(&mut cancelled_pdf, &dir, &hooks)
             .unwrap();
         assert_eq!(conv.last_report().status, RunStatus::Cancelled);
@@ -4490,6 +5762,96 @@ mod tests {
         assert_eq!(report.issues.len(), 1, "{:?}", report.issues);
         assert_eq!(report.issues[0].page, 0);
         assert_eq!(report.issues[0].kind, IssueKind::ImageExtraction);
+    }
+
+    #[test]
+    fn report_records_no_stage_timings_on_the_fast_path() {
+        // The fast path runs no page stage, so a clean `Never` run has an
+        // empty per-stage table rather than zeroed entries.
+        let mut conv = HybridConverter::new(never_config(), &temp_dir("stages_fast_cache"));
+        let mut pdf = FakePdf::new(vec![
+            page_words("first page words"),
+            page_words("second page words"),
+        ]);
+        conv.convert_pdf_source(
+            &mut pdf,
+            &temp_dir("stages_fast"),
+            &ProgressHooks::default(),
+        )
+        .unwrap();
+
+        let report = conv.last_report();
+        assert_eq!(report.pages_fast, 2);
+        assert!(
+            report.stage_timings.is_empty(),
+            "{:?}",
+            report.stage_timings
+        );
+    }
+
+    #[test]
+    fn report_records_the_surgical_stages() {
+        // Surgical on a text page with no math fonts: the text-layer and
+        // box-detection stages run, the crop/recognize/splice stages do not
+        // (nothing to decode), and no model is needed for either.
+        let mut conv = HybridConverter::new(
+            ConverterConfig {
+                routing: RoutingOpts {
+                    routing_mode: RoutingMode::Surgical,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            &temp_dir("stages_surgical_cache"),
+        );
+        let mut pdf = FakePdf::new(vec![
+            FakePage::from_text("plain body prose only", "Helvetica"),
+            FakePage::from_text("a second page of prose", "Helvetica"),
+        ]);
+        conv.convert_pdf_source(
+            &mut pdf,
+            &temp_dir("stages_surgical"),
+            &ProgressHooks::default(),
+        )
+        .unwrap();
+
+        let report = conv.last_report();
+        let stages: Vec<(Stage, usize)> = report
+            .stage_timings
+            .iter()
+            .map(|timing| (timing.stage, timing.calls))
+            .collect();
+        assert_eq!(
+            stages,
+            vec![
+                (Stage::SurgicalTextLayer, 2),
+                (Stage::SurgicalFormulaBoxes, 2),
+            ],
+            "one call per page, in first-run order"
+        );
+        assert!(
+            report
+                .stage_timings
+                .iter()
+                .all(|timing| timing.seconds >= 0.0),
+            "{:?}",
+            report.stage_timings
+        );
+    }
+
+    #[test]
+    fn timed_folds_repeated_calls_into_one_entry() {
+        let mut conv = HybridConverter::new(never_config(), &temp_dir("stages_timed_cache"));
+        assert_eq!(conv.timed(Stage::Prepare, |_| 7u32), 7);
+        assert_eq!(conv.timed(Stage::Gate, |_| 8u32), 8);
+        assert_eq!(conv.timed(Stage::Prepare, |_| 9u32), 9);
+
+        let timings = &conv.last_report().stage_timings;
+        assert_eq!(timings.len(), 2);
+        assert_eq!(timings[0].stage, Stage::Prepare);
+        assert_eq!(timings[0].calls, 2);
+        assert_eq!(timings[1].stage, Stage::Gate);
+        assert_eq!(timings[1].calls, 1);
     }
 
     #[test]
@@ -4682,16 +6044,18 @@ mod tests {
     fn interleave_places_asset_between_text_bands() {
         // Two text bands at y=100 and y=300; an asset whose bbox bottom sits
         // between them must appear between the two texts in the markdown.
-        let mut page = FakePage::default();
-        page.media_box = [0.0, 0.0, 612.0, 792.0];
-        page.md = Some(
-            "First paragraph text.
+        let mut page = FakePage {
+            media_box: [0.0, 0.0, 612.0, 792.0],
+            md: Some(
+                "First paragraph text.
 
 Figure 1: Test caption here
 
 Second paragraph text."
-                .into(),
-        );
+                    .into(),
+            ),
+            ..FakePage::default()
+        };
         for (i, ch) in "First paragraph text".chars().enumerate() {
             page.chars.push(SourceChar::new(
                 ch,
@@ -5203,10 +6567,9 @@ Second paragraph text."
     // ==================================================================
 
     fn render_opts_embed() -> crate::config::RenderOpts {
-        let mut r = crate::config::RenderOpts::default();
-        r.image_mode = crate::config::ImageMode::EmbedBase64;
-        r.max_embed_bytes = 1024;
-        r
+        crate::config::RenderOpts::default()
+            .with_image_mode(crate::config::ImageMode::EmbedBase64)
+            .with_max_embed_bytes(1024)
     }
 
     #[test]
@@ -5395,8 +6758,10 @@ Second paragraph text."
     fn visual_order_keeps_columns_intact() {
         // Two columns at the same baseline: visual order must not
         // interleave their glyphs (the reflow path would column-merge).
-        let mut page = crate::pdf_source::fake::FakePage::default();
-        page.md = None;
+        let mut page = crate::pdf_source::fake::FakePage {
+            md: None,
+            ..Default::default()
+        };
         let mut push = |ch: char, x: f32| {
             page.chars
                 .push(SourceChar::new(ch, x, 700.0, 7.0, 11.0, "H"));
@@ -5410,5 +6775,90 @@ Second paragraph text."
         let mut pdf = FakePdf::new(vec![page]);
         let md = visual_order_page_markdown(&mut pdf, 0).unwrap();
         assert_eq!(md, "LEFT\nRIGHT");
+    }
+
+    // ==================================================================
+    // Formula regions: refinement against text-layer math boxes
+    // ==================================================================
+
+    #[test]
+    fn math_boxes_refine_to_the_region_and_are_consumed() {
+        // Points. The region box grows by MATH_BOX_MARGIN_PTS on each side
+        // and a box qualifies on its center; claimed boxes leave the page
+        // list so overlapping regions cannot re-emit them.
+        let mut boxes = vec![
+            Rect::new(100.0, 200.0, 60.0, 20.0),
+            Rect::new(500.0, 600.0, 60.0, 20.0),
+        ];
+        let region = Rect::new(100.0, 195.0, 120.0, 40.0);
+        let refined = refined_math_boxes(&mut boxes, region);
+        assert_eq!(refined.len(), 1);
+        assert_eq!((refined[0].x, refined[0].y), (100.0, 200.0));
+        assert_eq!(boxes.len(), 1);
+        assert_eq!((boxes[0].x, boxes[0].y), (500.0, 600.0));
+        // Consumed: the same region can no longer claim that box.
+        assert!(refined_math_boxes(&mut boxes, region).is_empty());
+        assert_eq!(boxes.len(), 1);
+    }
+
+    #[test]
+    fn math_box_belongs_uses_the_center_and_the_margin() {
+        let bbox = Rect::new(100.0, 200.0, 100.0, 40.0);
+        // Grown box: x in [94, 206], y in [194, 246].
+        let corner = Rect::new(206.0, 246.0, 0.0, 0.0);
+        let past_right = Rect::new(206.5, 210.0, 0.0, 0.0);
+        let above_top = Rect::new(150.0, 193.0, 0.0, 0.0);
+        assert!(math_box_belongs(&corner, bbox, MATH_BOX_MARGIN_PTS));
+        assert!(!math_box_belongs(&past_right, bbox, MATH_BOX_MARGIN_PTS));
+        assert!(!math_box_belongs(&above_top, bbox, MATH_BOX_MARGIN_PTS));
+        // The center decides, not the origin: a wide box starting left of
+        // the region still belongs when its center lands inside.
+        let wide = Rect::new(60.0, 210.0, 80.0, 10.0);
+        assert!(math_box_belongs(&wide, bbox, MATH_BOX_MARGIN_PTS));
+    }
+
+    #[test]
+    fn formula_region_plausible_gates_by_height_and_area() {
+        // 1000 x 1400 render pixels: a quarter of the height is 350 px and
+        // 15% of the page area is 210_000 px^2.
+        let (page_h_px, page_px) = (1400.0, 1_400_000.0);
+        // Both budgets met exactly at the boundary.
+        assert!(formula_region_plausible(600.0, 350.0, page_px, page_h_px));
+        // One pixel taller than a quarter page.
+        assert!(!formula_region_plausible(600.0, 351.0, page_px, page_h_px));
+        // Short enough but over the area budget (601 * 350 > 210_000).
+        assert!(!formula_region_plausible(601.0, 350.0, page_px, page_h_px));
+        // Area fits (100 * 360) yet the box spans more than a quarter page.
+        assert!(!formula_region_plausible(100.0, 360.0, page_px, page_h_px));
+    }
+
+    #[test]
+    fn display_math_member_gates_labels_blobs_and_inline_fragments() {
+        let line_height = 20.0;
+        let inline_max = 200.0;
+        // Display strip: wider than the inline threshold, under three lines.
+        let strip = Rect::new(10.0, 10.0, 250.0, 24.0);
+        // Label "(4)": too narrow, whatever its height.
+        let label = Rect::new(20.0, 10.0, 30.0, 40.0);
+        // Merged blob: display wide but taller than three lines.
+        let blob = Rect::new(30.0, 10.0, 250.0, 61.0);
+        // Inline fragment: narrow and no taller than 1.6 lines.
+        let inline = Rect::new(40.0, 10.0, 150.0, 30.0);
+        assert!(display_math_member(&strip, line_height, inline_max));
+        assert!(!display_math_member(&label, line_height, inline_max));
+        assert!(!display_math_member(&blob, line_height, inline_max));
+        assert!(!display_math_member(&inline, line_height, inline_max));
+        let gated = gated_math_members(&[strip, label, blob, inline], line_height, inline_max);
+        assert_eq!(gated.len(), 1);
+        assert_eq!((gated[0].x, gated[0].height), (strip.x, strip.height));
+    }
+
+    #[test]
+    fn crop_decode_budget_scales_with_area_and_clamps() {
+        assert_eq!(crop_decode_budget(Rect::new(0.0, 0.0, 0.0, 0.0)), 64);
+        assert_eq!(crop_decode_budget(Rect::new(0.0, 0.0, 200.0, 100.0)), 500);
+        // 153 x 30 pt fragment: 4590 px^2 / 40 = 114.75 -> 114.
+        assert_eq!(crop_decode_budget(Rect::new(0.0, 0.0, 153.0, 30.0)), 114);
+        assert_eq!(crop_decode_budget(Rect::new(0.0, 0.0, 400.0, 400.0)), 512);
     }
 }

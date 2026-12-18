@@ -5,7 +5,7 @@
 use std::time::Instant;
 
 fn bench(tag: &str, providers: &[String], path: &std::path::Path, reps: usize) {
-    use ort::{inputs, session::Session, value::Tensor};
+    use ort::{inputs, value::Tensor};
     let builder = ort::session::Session::builder().expect("builder");
     let mut builder = if providers.is_empty() {
         builder
