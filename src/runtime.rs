@@ -128,6 +128,47 @@ pub fn report() -> &'static RuntimeReport {
     bootstrap(&[])
 }
 
+/// Execution providers this process can request from the loaded ONNX Runtime
+/// library, in canonical lower-case names (`cpu`, `cuda`, `tensorrt`, `rocm`,
+/// `directml`, `openvino`, `coreml`).
+///
+/// Probes the EP availability flags (not session registration); an empty
+/// result means no runtime dylib was located. Selecting an EP the loaded
+/// library does not register still degrades to CPU in `engine::session_builder`
+/// — this probe is for diagnostics/bench planning, never a hard gate.
+pub fn execution_providers() -> Vec<&'static str> {
+    if report().dylib.is_none() {
+        return Vec::new();
+    }
+    use ort::ep::{CUDA, CoreML, DirectML, ExecutionProvider, OpenVINO, ROCm, TensorRT};
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    fn available<E: ExecutionProvider>(ep: E) -> bool {
+        catch_unwind(AssertUnwindSafe(|| ep.is_available().unwrap_or(false))).unwrap_or(false)
+    }
+    // Ensure the runtime locator has run before the first ort call.
+    let _ = embroider::cuda_available();
+    let mut out = vec!["cpu"];
+    if available(CUDA::default()) {
+        out.push("cuda");
+    }
+    if available(TensorRT::default()) {
+        out.push("tensorrt");
+    }
+    if available(ROCm::default()) {
+        out.push("rocm");
+    }
+    if available(DirectML::default()) {
+        out.push("directml");
+    }
+    if available(OpenVINO::default()) {
+        out.push("openvino");
+    }
+    if available(CoreML::default()) {
+        out.push("coreml");
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -158,6 +199,17 @@ mod tests {
         );
         assert!(cuda_dirs_from(&serde_json::json!({})).is_empty());
         assert!(cuda_dirs_from(&serde_json::json!({"prepended": [1, 2]})).is_empty());
+    }
+
+    #[test]
+    fn execution_provider_probe_is_safe_with_or_without_runtime() {
+        let providers = execution_providers();
+        if !providers.is_empty() {
+            assert_eq!(providers[0], "cpu", "{providers:?}");
+        }
+        if std::env::var("ORT_DYLIB_PATH").is_ok() && report().dylib.is_some() {
+            assert!(providers.contains(&"cpu"), "{providers:?}");
+        }
     }
 
     #[test]

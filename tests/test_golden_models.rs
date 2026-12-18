@@ -23,7 +23,8 @@
 //   ORT_DYLIB_PATH=<onnxruntime.dll> \
 //     cargo test --release --test test_golden_models -- --ignored --test-threads=1
 // Record goldens after an *intentional* output change: add
-// BOBINE_UPDATE_GOLDENS=1 to the line above.
+// BOBINE_UPDATE_GOLDENS=1 to the line above. `BOBINE_GOLDEN_FIXTURES=scanned_page`
+// (or comma-separated fixture names) restricts a run/update to specific fixtures.
 
 use std::path::{Path, PathBuf};
 

@@ -28,6 +28,14 @@ fn default_potatr_min_text_fill() -> f32 {
     0.2
 }
 
+fn default_ocr_cache_max_entries() -> usize {
+    32
+}
+
+fn default_ocr_cache_max_bytes() -> usize {
+    8 * 1024 * 1024
+}
+
 fn default_render_gate_min_layer_words() -> usize {
     30
 }
@@ -498,6 +506,17 @@ pub struct ModelOpts {
     /// arms instead of suppressing them.
     #[serde(default = "default_potatr_min_text_fill")]
     pub potatr_min_text_fill: f32,
+
+    /// Maximum number of OCR results (keyed by image content hash + OCR
+    /// configuration) retained in the converter's bounded LRU cache.
+    /// `0` disables the cache.
+    #[serde(default = "default_ocr_cache_max_entries")]
+    pub ocr_cache_max_entries: usize,
+
+    /// Approximate byte ceiling for the OCR result cache. Entries larger
+    /// than the budget are not cached.
+    #[serde(default = "default_ocr_cache_max_bytes")]
+    pub ocr_cache_max_bytes: usize,
 }
 
 config_setters!(ModelOpts {
@@ -510,6 +529,8 @@ config_setters!(ModelOpts {
     with_potatr_edge_threshold => potatr_edge_threshold: f32,
     with_potatr_suppress_iou => potatr_suppress_iou: f32,
     with_potatr_min_text_fill => potatr_min_text_fill: f32,
+    with_ocr_cache_max_entries => ocr_cache_max_entries: usize,
+    with_ocr_cache_max_bytes => ocr_cache_max_bytes: usize,
 });
 
 /// Render-health gate knobs (Option C, `docs/cid_render_blocker.md` §2).
@@ -790,6 +811,8 @@ impl Default for ModelOpts {
             potatr_edge_threshold: 0.5,
             potatr_suppress_iou: 0.5,
             potatr_min_text_fill: 0.2,
+            ocr_cache_max_entries: default_ocr_cache_max_entries(),
+            ocr_cache_max_bytes: default_ocr_cache_max_bytes(),
         }
     }
 }
@@ -1367,7 +1390,9 @@ mod tests {
                     .with_potatr_node_threshold(0.9)
                     .with_potatr_edge_threshold(0.4)
                     .with_potatr_suppress_iou(0.3)
-                    .with_potatr_min_text_fill(0.1),
+                    .with_potatr_min_text_fill(0.1)
+                    .with_ocr_cache_max_entries(16)
+                    .with_ocr_cache_max_bytes(4096),
             )
             .with_text(
                 TextOpts::default()

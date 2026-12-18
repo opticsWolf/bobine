@@ -53,6 +53,16 @@ class Resolution(unittest.TestCase):
         self.assertEqual(legacy.precision, "auto")
         self.assertEqual(legacy.model_precision, bobine.ModelPrecision.Fp16)
 
+    def test_ocr_cache_bounds_default_and_override(self):
+        cfg = bobine.ConverterConfig()
+        self.assertEqual(cfg.ocr_cache_max_entries, 32)
+        self.assertEqual(cfg.ocr_cache_max_bytes, 8388608)
+        tuned = bobine.ConverterConfig(
+            ocr_cache_max_entries=0, ocr_cache_max_bytes=1024
+        )
+        self.assertEqual(tuned.ocr_cache_max_entries, 0)
+        self.assertEqual(tuned.ocr_cache_max_bytes, 1024)
+
     def test_setting_both_is_a_conflict(self):
         with self.assertRaises(ValueError) as err:
             bobine.ConverterConfig(

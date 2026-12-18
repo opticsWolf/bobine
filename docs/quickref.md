@@ -331,6 +331,20 @@ onto the older `model_precision` / `model_quantization` fields and wins
 when set; setting both is refused at construction. `q8` is refused by
 name: bobine has no q8 artifact, `int8` is the compact pair.
 
+Provider lists accept `cuda`, `tensorrt`/`trt`, `rocm`, `directml`,
+`openvino`, `coreml`, and `cpu` in either friendly or `*ExecutionProvider`
+form. Only CUDA has measured defaults; the other accelerators stay opt-in,
+and requesting one the loaded ONNX Runtime library cannot register logs a
+warning and falls back to CPU. Rust callers can inspect the loaded runtime
+with `bobine::runtime::execution_providers()` (canonical lower-case names,
+including `cpu`). TensorRT is mapped directly by bobine (embroider 0.17
+does not map it yet); engine-cache options are not enabled by default, so
+measure engine build time before adopting it for the encoder/decoder.
+TexTeller provider splits are explicit per slot: for example
+`encoder_ort_providers=["cuda","cpu"]` with
+`decoder_ort_providers=["CPUExecutionProvider"]` keeps the compute-bound
+ViT on the GPU and the latency-bound autoregressive decoder on CPU.
+
 `HybridConverter.describe()` reports the decision per pass, before and
 after the models load:
 
@@ -390,6 +404,8 @@ import json; data = json.loads(doc.json)  # typed values, formulas kept
 | `potatr_edge_threshold` | `0.5` | Edge-link threshold for structure refinement |
 | `potatr_suppress_iou` | `0.5` | IoU at which a POTATR claim suppresses an overlapping layout region |
 | `potatr_min_text_fill` | `0.2` | Min fraction of claimed cells carrying text (textless claims fall back to region arms) |
+| `ocr_cache_max_entries` | `32` | Max OCR results retained in the converter's bounded content-hash LRU cache (`0` disables) |
+| `ocr_cache_max_bytes` | `8388608` | Approximate byte ceiling for the OCR cache (8 MiB) |
 | `device` | `"auto"` | Where every pass runs: `auto` (each slot's measured policy), `cpu`, or `cuda`. `cuda` overrides the table slots' measured CPU pin |
 | `precision` | `"auto"` | Weight precision: `auto`, `fp32`, `fp16`, `int8`. Maps onto `model_precision`/`model_quantization` and **is authoritative when set**; `q8` is refused by name (no such artifact) |
 | `document_timeout_secs` | `None` | Wall-clock budget for one PDF run in seconds (`None` = no limit; Rust `RuntimeOpts::with_document_timeout_secs`). Stops at the next page boundary like a `should_continue` cancellation and reports `partial_success` with a `timeout` issue; between pages only, and non-PDF input is never interrupted. `0`, negatives, `nan`, `inf` are refused |
@@ -413,7 +429,7 @@ import json; data = json.loads(doc.json)  # typed values, formulas kept
 | `formula_layout_fallback` | `False` | Layout `equation` regions when text layer has no math fonts |
 | `math_char_threshold` | `30` | Auto: math chars before flagging a page |
 | `scanned_text_threshold` | `50` | Auto: max chars for scanned-page detection |
-| `ocr_lang` | `"en"` | CTC charset fallback when the rec model lacks metadata |
+| `ocr_lang` | `"en"` | CTC charset fallback when the rec model lacks metadata; part of the OCR cache key |
 | `sanitize_ocr` | `True` | Post-OCR LaTeX repair (fence fixup, `\left`/`\right` balance, script split); set `False` to get raw OCR text |
 | `render_gate_enabled` | `True` | Render-health gate master switch (Option C; active only while built against pdf_oxide < 0.3.79, upstream #3098) |
 | `render_gate_min_layer_words` | `30` | Min text-layer words for the gate to judge a page (below = scanned/thin, gate passes) |
