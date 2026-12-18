@@ -174,30 +174,29 @@ fn docx_pictures_stage_into_work_dir() {
 fn xlsx_pictures_land_in_gallery() {
     // xlsx drawings drop out of markdown; package-level staging appends them
     // to the workbook output gallery.
-    for (name, work_name) in [("types.xlsx", "xlsx_img")] {
-        let work = work_dir(work_name);
-        let _ = std::fs::remove_dir_all(&work);
-        std::fs::create_dir_all(&work).expect("work dir");
-        let cfg = bobine::ConverterConfig::default();
-        let mut conv = bobine::HybridConverter::new(cfg, &work.join("cache"));
-        let md = conv.convert(&fixture(name), &work).expect("convert");
-        common::assert_ir_consistency(conv.last_ir(), &md);
-        assert!(md.contains("assets/office/img_"), "{name} gallery:\n{md}");
-        let staged: Vec<_> = std::fs::read_dir(work.join("assets").join("office"))
-            .expect("office asset dir")
-            .collect::<Result<_, _>>()
-            .expect("read dir");
-        assert_eq!(staged.len(), 1, "{name} staged count");
-        // Staged bytes are the generator's PNG (PNG magic + 16×16).
-        let bytes = std::fs::read(staged[0].path()).expect("read staged");
-        assert_eq!(
-            &bytes[..8],
-            &[137, 80, 78, 71, 13, 10, 26, 10],
-            "{name} png magic"
-        );
-        let img = image::load_from_memory(&bytes).expect("staged decodes");
-        assert_eq!((img.width(), img.height()), (16, 16), "{name} dims");
-    }
+    let (name, work_name) = ("types.xlsx", "xlsx_img");
+    let work = work_dir(work_name);
+    let _ = std::fs::remove_dir_all(&work);
+    std::fs::create_dir_all(&work).expect("work dir");
+    let cfg = bobine::ConverterConfig::default();
+    let mut conv = bobine::HybridConverter::new(cfg, &work.join("cache"));
+    let md = conv.convert(&fixture(name), &work).expect("convert");
+    common::assert_ir_consistency(conv.last_ir(), &md);
+    assert!(md.contains("assets/office/img_"), "{name} gallery:\n{md}");
+    let staged: Vec<_> = std::fs::read_dir(work.join("assets").join("office"))
+        .expect("office asset dir")
+        .collect::<Result<_, _>>()
+        .expect("read dir");
+    assert_eq!(staged.len(), 1, "{name} staged count");
+    // Staged bytes are the generator's PNG (PNG magic + 16×16).
+    let bytes = std::fs::read(staged[0].path()).expect("read staged");
+    assert_eq!(
+        &bytes[..8],
+        &[137, 80, 78, 71, 13, 10, 26, 10],
+        "{name} png magic"
+    );
+    let img = image::load_from_memory(&bytes).expect("staged decodes");
+    assert_eq!((img.width(), img.height()), (16, 16), "{name} dims");
 }
 
 #[test]

@@ -151,9 +151,9 @@ static OPS: &[(&str, &str)] = &[
     ("²", "^{2}"),
     ("³", "^{3}"),
     ("*", "\\ast"),
-    ("​", ""),
+    ("\u{200B}", ""),
     ("‍", ""),
-    ("⁠", ""),
+    ("\u{2060}", ""),
     ("˜", "\\sim"),
 ];
 static FUNC_NAMES: &[(&str, &str)] = &[
@@ -182,7 +182,7 @@ static ACCENTS: &[(&str, &str)] = &[
     ("^", "hat"),
     ("¯", "bar"),
     ("ˉ", "bar"),
-    ("¯​", "bar"),
+    ("¯\u{200B}", "bar"),
     ("-", "bar"),
     ("~", "tilde"),
     ("˜", "tilde"),
@@ -266,11 +266,11 @@ pub fn mathify(text: &str, stats: &mut MmlStats) -> String {
             out.push(ch);
         } else {
             let decomp: String = s.nfkd().collect();
-            if decomp.chars().count() == 1 {
-                if let Some(cmd) = lookup(GREEK, &decomp) {
-                    out.push_str(cmd);
-                    continue;
-                }
+            if decomp.chars().count() == 1
+                && let Some(cmd) = lookup(GREEK, &decomp)
+            {
+                out.push_str(cmd);
+                continue;
             }
             let base: String = decomp.chars().filter(|c| (*c as u32) < 128).collect();
             if !base.is_empty()
@@ -474,10 +474,10 @@ fn cat(a: &str, b: &str) -> String {
     } else {
         None
     };
-    if let Some(l) = lead {
-        if trailing_scripts(a).contains(&l) {
-            return format!("{a}{{}}{b}");
-        }
+    if let Some(l) = lead
+        && trailing_scripts(a).contains(&l)
+    {
+        return format!("{a}{{}}{b}");
     }
     format!("{a}{b}")
 }
@@ -540,10 +540,10 @@ fn tex<'a, 'input>(node: Node<'a, 'input>, stats: &mut MmlStats) -> String {
                     _ => "\\right]".to_string(),
                 };
             }
-            if txt.chars().count() == 1 {
-                if let Some(op) = lookup(OPS, &txt) {
-                    return op.to_string();
-                }
+            if txt.chars().count() == 1
+                && let Some(op) = lookup(OPS, &txt)
+            {
+                return op.to_string();
             }
             mathify(&txt, stats)
         }
@@ -686,10 +686,11 @@ fn tex<'a, 'input>(node: Node<'a, 'input>, stats: &mut MmlStats) -> String {
                 }
                 return out;
             }
-            if t == "mover" && over.chars().count() == 1 {
-                if let Some(acc) = lookup(ACCENTS, &over) {
-                    return format!("\\{acc}{{{base}}}");
-                }
+            if t == "mover"
+                && over.chars().count() == 1
+                && let Some(acc) = lookup(ACCENTS, &over)
+            {
+                return format!("\\{acc}{{{base}}}");
             }
             let mut out = base;
             if t == "munder" || t == "munderover" {

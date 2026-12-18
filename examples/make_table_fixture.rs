@@ -55,9 +55,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ])
             .with_header_row()
             .with_style({
-                let mut st = pdf_oxide::writer::TableStyle::default();
-                st.header_background = None; // gray fill rects confuse the grid detector
-                st
+                pdf_oxide::writer::TableStyle {
+                    header_background: None, // gray fill rects confuse the grid detector
+                    ..Default::default()
+                }
             })
             .with_column_widths(vec![
                 ColumnWidth::Fixed(120.0),
@@ -91,7 +92,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 )
                 .map(|ts| {
                     ts.into_iter()
-                        .filter(|t| t.bbox.map_or(false, |b| b.intersects(&page_rect)))
+                        .filter(|t| t.bbox.is_some_and(|b| b.intersects(&page_rect)))
                         .collect()
                 }),
             ),

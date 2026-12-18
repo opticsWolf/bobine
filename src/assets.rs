@@ -47,10 +47,10 @@ fn split_src_and_title(raw: &str) -> &str {
         return raw;
     }
     // First token up to whitespace (or a <...> wrapper).
-    if let Some(rest) = raw.strip_prefix('<') {
-        if let Some(end) = rest.find('>') {
-            return &rest[..end];
-        }
+    if let Some(rest) = raw.strip_prefix('<')
+        && let Some(end) = rest.find('>')
+    {
+        return &rest[..end];
     }
     raw.split_whitespace().next().unwrap_or(raw)
 }
@@ -128,10 +128,8 @@ pub fn stage_images_as_okf_assets(
             return caps.get(0).map(|m| m.as_str()).unwrap_or("").to_string();
         }
         let dest = assets_dir.join(format!("{aid}{ext}"));
-        if !dest.exists() {
-            if std::fs::copy(&cand, &dest).is_err() {
-                return caps.get(0).map(|m| m.as_str()).unwrap_or("").to_string();
-            }
+        if !dest.exists() && std::fs::copy(&cand, &dest).is_err() {
+            return caps.get(0).map(|m| m.as_str()).unwrap_or("").to_string();
         }
         format!("![{alt}](okf-asset://{aid})")
     });

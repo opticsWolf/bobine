@@ -761,14 +761,18 @@ fn object_to_json(
 fn decode_pdf_text_string(bytes: &[u8]) -> String {
     if bytes.starts_with(&[0xFE, 0xFF]) {
         let units: Vec<u16> = bytes[2..]
-            .chunks_exact(2)
-            .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_be_bytes(*pair))
             .collect();
         String::from_utf16(&units).unwrap_or_else(|_| String::from_utf8_lossy(bytes).into_owned())
     } else if bytes.starts_with(&[0xFF, 0xFE]) {
         let units: Vec<u16> = bytes[2..]
-            .chunks_exact(2)
-            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_le_bytes(*pair))
             .collect();
         String::from_utf16(&units).unwrap_or_else(|_| String::from_utf8_lossy(bytes).into_owned())
     } else {
@@ -877,25 +881,25 @@ fn collect_embedded_filename_aliases(
     {
         let mut index = 1;
         while index < names.len() {
-            if let Ok(filespec) = document.resolve_object(&names[index]) {
-                if let Some(filespec) = filespec.as_dict() {
-                    let filename = filespec
-                        .get("UF")
-                        .or_else(|| filespec.get("F"))
-                        .and_then(|name| document.resolve_object(name).ok())
-                        .and_then(|name| name.as_string().map(|bytes| bytes.to_vec()));
-                    if let Some(filename) = filename {
-                        let lossy = String::from_utf8_lossy(&filename).into_owned();
-                        let decoded = decode_pdf_text_string(&filename);
-                        aliases
-                            .entry(lossy)
-                            .and_modify(|seen| {
-                                if seen.as_deref() != Some(decoded.as_str()) {
-                                    *seen = None;
-                                }
-                            })
-                            .or_insert(Some(decoded));
-                    }
+            if let Ok(filespec) = document.resolve_object(&names[index])
+                && let Some(filespec) = filespec.as_dict()
+            {
+                let filename = filespec
+                    .get("UF")
+                    .or_else(|| filespec.get("F"))
+                    .and_then(|name| document.resolve_object(name).ok())
+                    .and_then(|name| name.as_string().map(|bytes| bytes.to_vec()));
+                if let Some(filename) = filename {
+                    let lossy = String::from_utf8_lossy(&filename).into_owned();
+                    let decoded = decode_pdf_text_string(&filename);
+                    aliases
+                        .entry(lossy)
+                        .and_modify(|seen| {
+                            if seen.as_deref() != Some(decoded.as_str()) {
+                                *seen = None;
+                            }
+                        })
+                        .or_insert(Some(decoded));
                 }
             }
             index += 2;

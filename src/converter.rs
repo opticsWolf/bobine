@@ -385,7 +385,7 @@ fn figure_block(ctx: &RegionCtx<'_>, bbox: Rect, block_no: usize) -> Option<Stri
     let matched = best_embedded_match(&bbox, ctx.assets, 0.6)
         .and_then(|ai| ctx.assets.get(ai))
         .filter(|a| {
-            a.bbox_pts.map_or(false, |b| {
+            a.bbox_pts.is_some_and(|b| {
                 (b.width as f64) * (b.height as f64) >= ctx.config.render.min_figure_area_pts
             })
         });
@@ -459,22 +459,22 @@ fn text_block(
     if already {
         return None;
     }
-    if let Some(crop) = crop_image(ctx.img, base, ctx.dpi, 0.0) {
-        if let Ok(lines) = engine.ocr_lines(&crop) {
-            let t: String = lines
-                .into_iter()
-                .map(|l| l.text)
-                .filter(|t| !t.is_empty())
-                .collect::<Vec<_>>()
-                .join(" ");
-            if !t.trim().is_empty() {
-                ocr_claimed.push(base);
-                let mut t = t;
-                if lab.contains("title") {
-                    t = format!("## {}", t);
-                }
-                return Some(t);
+    if let Some(crop) = crop_image(ctx.img, base, ctx.dpi, 0.0)
+        && let Ok(lines) = engine.ocr_lines(&crop)
+    {
+        let t: String = lines
+            .into_iter()
+            .map(|l| l.text)
+            .filter(|t| !t.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        if !t.trim().is_empty() {
+            ocr_claimed.push(base);
+            let mut t = t;
+            if lab.contains("title") {
+                t = format!("## {}", t);
             }
+            return Some(t);
         }
     }
     None
@@ -498,6 +498,9 @@ struct PotatrPrepass {
 
 /// POTATR page pre-pass (P2). Returns claims, or an empty pre-pass when the
 /// backend, the word gate, or the forward pass says not to.
+// Eight stage inputs are threaded from region dispatch; grouping them would
+// add a struct just for this call, for a pure style lint.
+#[allow(clippy::too_many_arguments)]
 fn potatr_prepass(
     config: &ConverterConfig,
     engine: &mut OnnxEngine,
@@ -637,7 +640,7 @@ fn potatr_route_claims(
             if iou > iou_t || cover > iou_t {
                 suppressed[ri] = true;
                 let anchor_iou = crate::rapid_potatr::rect_iou(&table.bbox, rb);
-                if best.map_or(true, |(bi, _)| anchor_iou > bi) {
+                if best.is_none_or(|(bi, _)| anchor_iou > bi) {
                     best = Some((anchor_iou, ri));
                 }
             }
@@ -787,23 +790,20 @@ fn table_block(
     }
     if let Some(crop) = crop_image(ctx.img, bbox, ctx.dpi, 0.0) {
         // Scanned table: OCR the crop, then SLANet-plus structure.
-        match engine
+        if let Ok(Ok(Some(html))) = engine
             .ocr_lines(&crop)
             .map(|lines| engine.recognize_table(&crop, &lines))
         {
-            Ok(Ok(Some(html))) => {
-                info!(
-                    "page {}: table recognized ({}px crop)",
-                    ctx.page_index + 1,
-                    crop.width()
-                );
-                return if ctx.config.text.convert_html_tables {
-                    crate::tables::html_tables_to_gfm(&html)
-                } else {
-                    html
-                };
-            }
-            Ok(Ok(None)) | Ok(Err(_)) | Err(_) => {}
+            info!(
+                "page {}: table recognized ({}px crop)",
+                ctx.page_index + 1,
+                crop.width()
+            );
+            return if ctx.config.text.convert_html_tables {
+                crate::tables::html_tables_to_gfm(&html)
+            } else {
+                html
+            };
         }
     }
     format!("[table: {}]", region_label)
@@ -943,6 +943,9 @@ fn sanitize_ocr_latex(config: &ConverterConfig, latex: &str) -> Option<String> {
     }
 }
 
+// Eight stage inputs are threaded from region dispatch; grouping them would
+// change the stage signature for a pure style lint.
+#[allow(clippy::too_many_arguments)]
 fn math_blocks(
     ctx: &RegionCtx<'_>,
     pdf: &mut dyn PdfSource,
@@ -1371,6 +1374,9 @@ fn potatr_table_bbox(table: &crate::rapid_potatr::PotatrTable, scale: f32) -> BB
 /// re-emitted into `blocks` — only homeless lines reach the output.
 /// Moving this before dispatch would change output (goldens); do that
 /// as a deliberate behavior fix, not a refactor.
+// Stage inputs are threaded from region dispatch; grouping them would
+// change the stage signature for a pure style lint.
+#[allow(clippy::too_many_arguments)]
 fn repair_seams(
     page_chars: &[SourceChar],
     sorted: &[crate::rapid_layout::LayoutRegion],
@@ -1476,7 +1482,7 @@ fn nearest_seam_region(
         } else {
             0.0
         };
-        if best.map_or(true, |(bd, _)| d < bd) {
+        if best.is_none_or(|(bd, _)| d < bd) {
             best = Some((d, ri));
         }
     }
@@ -1914,9 +1920,10 @@ impl HybridConverter {
 
     /// Reset the IR for a new run (same point as `last_report`).
     fn reset_ir(&mut self, promote_title: bool) {
-        let mut ir = ConvertedIr::default();
-        ir.promote_title = promote_title;
-        self.last_ir = ir;
+        self.last_ir = ConvertedIr {
+            promote_title,
+            ..Default::default()
+        };
         self.ir_counters = [0; 6];
     }
 
@@ -2502,10 +2509,10 @@ impl HybridConverter {
                 .unwrap_or_default()
                 .to_ascii_lowercase();
             if extension == "jats" {
-                if self.config.math.prefer_embedded_jats {
-                    if let Some(jats) = self.embedded_jats(&file) {
-                        return (Some(jats), Vec::new());
-                    }
+                if self.config.math.prefer_embedded_jats
+                    && let Some(jats) = self.embedded_jats(&file)
+                {
+                    return (Some(jats), Vec::new());
                 }
                 continue;
             }
@@ -2528,10 +2535,10 @@ impl HybridConverter {
                     continue;
                 }
             } else if extension == "xml" && looks_like_jats_article(xml) {
-                if self.config.math.prefer_embedded_jats {
-                    if let Some(jats) = self.embedded_jats(&file) {
-                        return (Some(jats), Vec::new());
-                    }
+                if self.config.math.prefer_embedded_jats
+                    && let Some(jats) = self.embedded_jats(&file)
+                {
+                    return (Some(jats), Vec::new());
                 }
                 continue;
             }
@@ -2955,9 +2962,9 @@ impl HybridConverter {
         boxes.retain(|bbox| {
             !spans.iter().any(|span| {
                 span.origin != MathOrigin::AltDescription
-                    && span.bbox.map_or(false, |math_bbox| {
-                        overlap_of_smaller_rect(bbox, &math_bbox) >= 0.35
-                    })
+                    && span
+                        .bbox
+                        .is_some_and(|math_bbox| overlap_of_smaller_rect(bbox, &math_bbox) >= 0.35)
             })
         });
         self.math_source_report.suppressed_ocr_spans += before.saturating_sub(boxes.len());
@@ -3120,12 +3127,12 @@ impl HybridConverter {
         for (j, cluster) in work.clusters.iter().enumerate() {
             if let Some(crop) =
                 crop_image(&img, cluster.bounds, dpi, self.config.text.formula_pad_pts)
+                && crop.width() >= 4
+                && crop.height() >= 4
             {
-                if crop.width() >= 4 && crop.height() >= 4 {
-                    let p = work_dir.join(format!("_formula_p{}_{}.png", index, j));
-                    if crop.save(&p).is_ok() {
-                        work.crops.push((j, p));
-                    }
+                let p = work_dir.join(format!("_formula_p{}_{}.png", index, j));
+                if crop.save(&p).is_ok() {
+                    work.crops.push((j, p));
                 }
             }
         }
@@ -3360,10 +3367,10 @@ fn gallery_sources(
         if referenced {
             continue; // already referenced inline by figure branch / interleave
         }
-        if let Some(b) = a.bbox_pts {
-            if f64::from(b.width) * f64::from(b.height) < 100.0 {
-                continue; // decoration (logo/rule/bullet)
-            }
+        if let Some(b) = a.bbox_pts
+            && f64::from(b.width) * f64::from(b.height) < 100.0
+        {
+            continue; // decoration (logo/rule/bullet)
         }
         sources.push(src);
     }
@@ -3447,7 +3454,7 @@ fn caption_alt(text: &str, max_chars: usize) -> Option<String> {
     // a supplementary tag ("S1"), or nothing but punctuation.
     // (`rest` is non-empty per the check above; `map_or` avoids an unwrap
     // on untrusted caption text.)
-    if !rest.chars().next().map_or(false, |c| c.is_ascii_digit())
+    if !rest.chars().next().is_some_and(|c| c.is_ascii_digit())
         && !rest.chars().any(|c| c.is_ascii_alphanumeric())
     {
         return None;
@@ -3486,11 +3493,9 @@ pub(crate) fn promote_headings(md: &str) -> String {
             out.push(line.to_string());
             continue;
         }
-        if !in_fence {
-            if let Some(h) = promote_heading_line(t) {
-                out.push(h);
-                continue;
-            }
+        if !in_fence && let Some(h) = promote_heading_line(t) {
+            out.push(h);
+            continue;
         }
         out.push(line.to_string());
     }
@@ -3581,12 +3586,12 @@ fn split_section_prefix(s: &str) -> Option<(usize, &str, bool)> {
     }
     // Single capital letter.
     let c = b[0] as char;
-    if c.is_ascii_uppercase() {
-        if let Some(after_dot) = s[1..].strip_prefix(". ") {
-            let rest = after_dot.trim();
-            if !rest.is_empty() {
-                return Some((3, rest, false));
-            }
+    if c.is_ascii_uppercase()
+        && let Some(after_dot) = s[1..].strip_prefix(". ")
+    {
+        let rest = after_dot.trim();
+        if !rest.is_empty() {
+            return Some((3, rest, false));
         }
     }
     None
@@ -3603,7 +3608,7 @@ fn short_title_like(rest: &str) -> bool {
         return false;
     }
     let starts_capital = match rest.split_whitespace().next() {
-        Some(w) => w.chars().next().map_or(false, |c| c.is_uppercase()),
+        Some(w) => w.chars().next().is_some_and(|c| c.is_uppercase()),
         None => false,
     };
     starts_capital && rest.split_whitespace().count() <= 8
@@ -3785,7 +3790,7 @@ fn nearby_caption_text(
                 fig.y - (cr.y + cr.height) // caption above figure
             }
         };
-        if gap <= max_gap_pts && best.map_or(true, |(bg, _)| gap < bg) {
+        if gap <= max_gap_pts && best.is_none_or(|(bg, _)| gap < bg) {
             best = Some((gap, j));
         }
     }
@@ -3871,14 +3876,14 @@ fn interleave_images(
         let hi = (li + 2).min(lines.len());
         let mut alt: Option<String> = None;
         let mut best_dist = f32::INFINITY;
-        for j in lo..hi {
-            let Some(c) = caption_alt(&lines[j].2, 120) else {
+        for line in &lines[lo..hi] {
+            let Some(c) = caption_alt(&line.2, 120) else {
                 continue;
             };
-            let dist = if lines[j].0 >= bottom {
-                lines[j].0 - bottom
+            let dist = if line.0 >= bottom {
+                line.0 - bottom
             } else {
-                bottom - lines[j].1
+                bottom - line.1
             };
             if dist < best_dist {
                 best_dist = dist;
@@ -3916,16 +3921,13 @@ fn interleave_images(
                 break;
             }
         }
-        match hit {
-            Some((pos, matched_len)) => {
-                // Original byte offset of the match start, snapped to the
-                // beginning of its markdown line.
-                let orig = offsets.get(pos).copied().unwrap_or(0);
-                let line_start = md[..orig].rfind('\n').map_or(0, |p| p + 1);
-                insertions.push((line_start, link));
-                cursor = pos + matched_len;
-            }
-            None => {} // unmatchable line — gallery fallback handles it
+        if let Some((pos, matched_len)) = hit {
+            // Original byte offset of the match start, snapped to the
+            // beginning of its markdown line.
+            let orig = offsets.get(pos).copied().unwrap_or(0);
+            let line_start = md[..orig].rfind('\n').map_or(0, |p| p + 1);
+            insertions.push((line_start, link));
+            cursor = pos + matched_len;
         }
     }
 
@@ -4272,7 +4274,7 @@ fn best_embedded_match(
             continue;
         }
         let cov = inter / area;
-        if cov >= min_coverage && best.map_or(true, |(bv, _)| cov > bv) {
+        if cov >= min_coverage && best.is_none_or(|(bv, _)| cov > bv) {
             best = Some((cov, i));
         }
     }
@@ -4523,11 +4525,11 @@ pub(crate) fn splice(md: &str, replacements: &[(String, String)]) -> String {
             result = result.replacen(needle, block, 1);
             continue;
         }
-        if !needle.is_empty() {
-            if let Some(new) = ws_replace(&result, needle, block) {
-                result = new;
-                continue;
-            }
+        if !needle.is_empty()
+            && let Some(new) = ws_replace(&result, needle, block)
+        {
+            result = new;
+            continue;
         }
         leftovers.push(block);
     }
@@ -6042,16 +6044,18 @@ mod tests {
     fn interleave_places_asset_between_text_bands() {
         // Two text bands at y=100 and y=300; an asset whose bbox bottom sits
         // between them must appear between the two texts in the markdown.
-        let mut page = FakePage::default();
-        page.media_box = [0.0, 0.0, 612.0, 792.0];
-        page.md = Some(
-            "First paragraph text.
+        let mut page = FakePage {
+            media_box: [0.0, 0.0, 612.0, 792.0],
+            md: Some(
+                "First paragraph text.
 
 Figure 1: Test caption here
 
 Second paragraph text."
-                .into(),
-        );
+                    .into(),
+            ),
+            ..FakePage::default()
+        };
         for (i, ch) in "First paragraph text".chars().enumerate() {
             page.chars.push(SourceChar::new(
                 ch,
@@ -6563,10 +6567,9 @@ Second paragraph text."
     // ==================================================================
 
     fn render_opts_embed() -> crate::config::RenderOpts {
-        let mut r = crate::config::RenderOpts::default();
-        r.image_mode = crate::config::ImageMode::EmbedBase64;
-        r.max_embed_bytes = 1024;
-        r
+        crate::config::RenderOpts::default()
+            .with_image_mode(crate::config::ImageMode::EmbedBase64)
+            .with_max_embed_bytes(1024)
     }
 
     #[test]
@@ -6755,8 +6758,10 @@ Second paragraph text."
     fn visual_order_keeps_columns_intact() {
         // Two columns at the same baseline: visual order must not
         // interleave their glyphs (the reflow path would column-merge).
-        let mut page = crate::pdf_source::fake::FakePage::default();
-        page.md = None;
+        let mut page = crate::pdf_source::fake::FakePage {
+            md: None,
+            ..Default::default()
+        };
         let mut push = |ch: char, x: f32| {
             page.chars
                 .push(SourceChar::new(ch, x, 700.0, 7.0, 11.0, "H"));

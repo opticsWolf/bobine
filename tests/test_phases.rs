@@ -26,11 +26,10 @@ fn temp_dir(tag: &str) -> PathBuf {
     d
 }
 
+type PhaseLog = Rc<RefCell<Vec<(&'static str, &'static str)>>>;
+
 /// Record `(phase, event)` pairs as the snake_case names the hook reports.
-fn recorder() -> (
-    Rc<RefCell<Vec<(&'static str, &'static str)>>>,
-    impl Fn(Phase, PhaseEvent) + 'static,
-) {
+fn recorder() -> (PhaseLog, impl Fn(Phase, PhaseEvent) + 'static) {
     let seen = Rc::new(RefCell::new(Vec::new()));
     let hook = {
         let seen = Rc::clone(&seen);

@@ -13,6 +13,7 @@ use std::path::Path;
 
 fn main() {
     println!("cargo:rerun-if-changed=Cargo.lock");
+    println!("cargo::rustc-check-cfg=cfg(pdf_oxide_pre_0_3_79)");
     println!("cargo:rerun-if-changed=Cargo.toml");
     println!("cargo:rerun-if-changed=build.rs");
 

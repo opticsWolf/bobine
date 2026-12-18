@@ -65,7 +65,7 @@ fn dollars_balanced(md: &str) -> bool {
         }
         prev = c;
     }
-    n % 2 == 0
+    n.is_multiple_of(2)
 }
 
 #[test]

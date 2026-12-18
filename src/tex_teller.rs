@@ -7,10 +7,10 @@
 use std::path::Path;
 
 use image::DynamicImage;
-use ndarray::{Array4, s};
+use ndarray::Array4;
 use ort::{inputs, session::Session};
 use tokenizers::Tokenizer;
-use tracing::{debug, info};
+use tracing::info;
 
 use crate::config::ModelPrecision;
 use crate::error::{BobineError, Result};
@@ -563,7 +563,7 @@ impl TexTeller {
                 Vec::with_capacity(3 + LAYERS * 4);
             inputs.push(("input_ids".into(), ids_value.into()));
             inputs.push(("encoder_hidden_states".into(), (&enc_value).into()));
-            inputs.push(("use_cache_branch".into(), (&*use_cache).into()));
+            inputs.push(("use_cache_branch".into(), use_cache.into()));
 
             if prefill {
                 // Every merged export declares all 48 past_key_values.* as

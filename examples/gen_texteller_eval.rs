@@ -231,10 +231,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let md = std::fs::read_to_string(&path)?;
         let mut cleaned = Vec::new();
         for raw in extract_displays(&md) {
-            if let Some(tex) = clean(&raw) {
-                if seen.insert(tex.clone()) {
-                    cleaned.push(tex);
-                }
+            if let Some(tex) = clean(&raw)
+                && seen.insert(tex.clone())
+            {
+                cleaned.push(tex);
             }
         }
         if !cleaned.is_empty() {

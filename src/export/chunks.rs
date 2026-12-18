@@ -123,10 +123,10 @@ impl ChunkBuilder {
         }
         self.char_count += block.text.chars().count() + usize::from(!self.texts.is_empty()) * 2;
         self.texts.push(block.text);
-        if let Some(page) = block.page {
-            if !self.pages.contains(&page) {
-                self.pages.push(page);
-            }
+        if let Some(page) = block.page
+            && !self.pages.contains(&page)
+        {
+            self.pages.push(page);
         }
         for id in block.source {
             if !self.sources.contains(&id) {
@@ -271,7 +271,9 @@ struct RawBlock {
     skip_headings: bool,
 }
 
+#[derive(Default)]
 enum ScanState {
+    #[default]
     Normal,
     Fence(char, usize),
     Math,
@@ -283,12 +285,6 @@ struct Parser {
     current: Vec<String>,
     skip_headings: bool,
     blocks: Vec<RawBlock>,
-}
-
-impl Default for ScanState {
-    fn default() -> Self {
-        ScanState::Normal
-    }
 }
 
 impl Parser {

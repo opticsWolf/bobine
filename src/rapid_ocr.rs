@@ -6,7 +6,7 @@
 
 use std::path::Path;
 
-use image::{DynamicImage, GenericImageView, GrayImage};
+use image::DynamicImage;
 use ndarray::{Array3, Array4};
 use ort::{inputs, session::Session};
 use tracing::info;
@@ -648,16 +648,6 @@ impl RapidOcr {
     // ------------------------------------------------------------------
     // Text recognition
     // ------------------------------------------------------------------
-
-    fn recognize_text(&mut self, crop: &DynamicImage) -> Result<Option<(String, f32)>> {
-        // Single-item batch: no padding possible (Wmax == own width), so
-        // this is exactly the historical per-line path.
-        Ok(self
-            .batch_recognize(std::slice::from_ref(crop))?
-            .into_iter()
-            .next()
-            .flatten())
-    }
 
     /// Align the decode charset with the model's output classes once.
     /// PaddleOCR exports vary in whether the metadata charset includes the

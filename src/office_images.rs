@@ -110,17 +110,17 @@ fn collect_pptx_shape_images(
             }
             Shape::Group(group) => collect_pptx_shape_images(&group.children, out),
             Shape::GraphicFrame(frame) => {
-                if let GraphicContent::OleObject(ole) = &frame.content {
-                    if let Some(data) = &ole.preview_data {
-                        out.push((
-                            frame.position.clone(),
-                            OfficeImage {
-                                alt: ole.name.clone().unwrap_or_default(),
-                                ext: pptx_format_ext(ole.preview_format.as_deref()),
-                                data: data.to_vec(),
-                            },
-                        ));
-                    }
+                if let GraphicContent::OleObject(ole) = &frame.content
+                    && let Some(data) = &ole.preview_data
+                {
+                    out.push((
+                        frame.position.clone(),
+                        OfficeImage {
+                            alt: ole.name.clone().unwrap_or_default(),
+                            ext: pptx_format_ext(ole.preview_format.as_deref()),
+                            data: data.to_vec(),
+                        },
+                    ));
                 }
             }
             _ => {}
@@ -447,7 +447,8 @@ fn splice_pptx_slide_markdown(md: &str, staged: &[(String, String)]) -> String {
     let gallery = staged
         .iter()
         .zip(used)
-        .filter_map(|((alt, rel), used)| (!used).then(|| format!("![{alt}]({rel})")))
+        .filter(|&((_, _), used)| !used)
+        .map(|((alt, rel), _)| format!("![{alt}]({rel})"))
         .collect::<Vec<_>>();
     if gallery.is_empty() {
         return rewritten;

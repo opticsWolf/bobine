@@ -7,7 +7,6 @@
 use std::path::PathBuf;
 
 use bobine::rapid_ocr::OcrLine;
-use bobine::rapid_table::RapidTable;
 
 fn temp_dir() -> PathBuf {
     std::env::temp_dir().join("bobine_table_test")

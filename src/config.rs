@@ -223,22 +223,17 @@ config_setters!(ProviderOpts {
 /// measured policy (layout/OCR take CUDA when the loaded library registers
 /// it; the table slots stay CPU-pinned); `cpu` and `cuda` override that
 /// policy for every pass, which is the point of asking.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum Device {
     /// Each slot's measured policy (the pre-0.9 behaviour).
+    #[default]
     Auto,
     /// Every pass on CPU.
     Cpu,
     /// Every pass on CUDA with CPU fallback (including the CPU-pinned
     /// table slots, whose pin is a measurement, not a hard limit).
     Cuda,
-}
-
-impl Default for Device {
-    fn default() -> Self {
-        Self::Auto
-    }
 }
 
 impl Device {
@@ -275,11 +270,12 @@ impl Device {
 /// (~303 MB, CPU speed tier) and the layout/OCR/table graphs ship one
 /// precision. `q8` is therefore refused **by name**, with the word that
 /// would have worked, instead of being accepted and ignored.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum Precision {
     /// The configured `model_precision` / `model_quantization` (fp32/fp32
     /// unless they were set).
+    #[default]
     Auto,
     /// Full-precision weights (the reference variant).
     Fp32,
@@ -287,12 +283,6 @@ pub enum Precision {
     Fp16,
     /// Dynamic-int8 TexTeller pair (CPU speed tier; do not pair with CUDA).
     Int8,
-}
-
-impl Default for Precision {
-    fn default() -> Self {
-        Self::Auto
-    }
 }
 
 impl Precision {
@@ -688,7 +678,7 @@ config_setters!(MathOpts {
 /// Grouped into sub-structs by concern; `#[serde(flatten)]` keeps the
 /// serialized (JSON/TOML) form flat, so files written by older versions
 /// still parse.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[non_exhaustive]
 pub struct ConverterConfig {
     /// Page-routing knobs.
@@ -1032,21 +1022,6 @@ impl ConverterConfig {
             ));
         }
         Ok(())
-    }
-}
-
-impl Default for ConverterConfig {
-    fn default() -> Self {
-        Self {
-            routing: RoutingOpts::default(),
-            runtime: RuntimeOpts::default(),
-            providers: ProviderOpts::default(),
-            render: RenderOpts::default(),
-            health: RenderHealthOpts::default(),
-            models: ModelOpts::default(),
-            text: TextOpts::default(),
-            math: MathOpts::default(),
-        }
     }
 }
 

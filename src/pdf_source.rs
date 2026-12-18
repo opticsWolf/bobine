@@ -385,7 +385,7 @@ impl PdfSource for PdfDocumentSource {
             .map_err(|e| BobineError::PdfOxide(format!("extract_tables: {e}")))?;
         Ok(tables
             .into_iter()
-            .filter(|table| table.bbox.map_or(false, |bbox| bbox.intersects(&rect)))
+            .filter(|table| table.bbox.is_some_and(|bbox| bbox.intersects(&rect)))
             .map(|table| SourceTable {
                 has_header: table.has_header,
                 col_count: table.col_count,
@@ -500,7 +500,7 @@ impl PdfSource for PdfDocumentSource {
                 max_nodes,
                 &mut formula_index,
                 raw_metadata.as_deref(),
-                &embedded_files,
+                embedded_files,
                 max_formula_attachment_bytes,
                 raw_warning.as_deref(),
                 attachment_warning.as_deref(),
@@ -571,7 +571,7 @@ impl PdfSource for Pdf {
         let objs = self
             .extract_images(index)
             .map_err(|e| BobineError::PdfOxide(format!("extract_images: {e}")))?;
-        std::fs::create_dir_all(dir).map_err(|e| BobineError::Io(e))?;
+        std::fs::create_dir_all(dir).map_err(BobineError::Io)?;
         let mut out = Vec::with_capacity(objs.len());
         for (n, obj) in objs.iter().enumerate() {
             // Preserve original bytes for JPEG-encoded images (the dominant
@@ -619,7 +619,7 @@ impl PdfSource for Pdf {
             .map_err(|e| BobineError::PdfOxide(format!("extract_tables: {e}")))?;
         Ok(tables
             .into_iter()
-            .filter(|t| t.bbox.map_or(false, |b| b.intersects(&rect)))
+            .filter(|t| t.bbox.is_some_and(|b| b.intersects(&rect)))
             .map(|t| SourceTable {
                 has_header: t.has_header,
                 col_count: t.col_count,
@@ -659,6 +659,9 @@ impl PdfSource for Pdf {
     }
 }
 
+// Thirteen parser inputs are threaded from the structure-tree walk; grouping
+// them into a struct would touch the conversion path for a pure style lint.
+#[allow(clippy::too_many_arguments)]
 fn collect_formula_spans(
     elem: &pdf_oxide::structure::StructElem,
     inherited_page: Option<u32>,
@@ -1050,13 +1053,10 @@ fn serialize_formula_children(
 }
 
 fn mathml_tag(elem: &pdf_oxide::structure::StructElem) -> Option<&'static str> {
-    let role = elem
-        .source_role
-        .as_deref()
-        .or_else(|| match &elem.struct_type {
-            pdf_oxide::structure::StructType::Custom(name) => Some(name.as_str()),
-            _ => None,
-        })?;
+    let role = elem.source_role.as_deref().or(match &elem.struct_type {
+        pdf_oxide::structure::StructType::Custom(name) => Some(name.as_str()),
+        _ => None,
+    })?;
     let local = role.rsplit(':').next().unwrap_or(role);
     Some(match local {
         "math" => "math",
@@ -1129,7 +1129,7 @@ fn union_bbox(bbox: &mut Option<Rect>, other: &Rect) {
             let y1 = (current.y + current.height).max(other.y + other.height);
             Rect::new(x0, y0, x1 - x0, y1 - y0)
         }
-        None => other.clone(),
+        None => *other,
     });
 }
 
@@ -1184,9 +1184,11 @@ pub(crate) mod fake {
     impl FakePage {
         /// A page whose chars mirror `text`, laid out left→right at y=700.
         pub fn from_text(text: &str, font: &str) -> Self {
-            let mut page = Self::default();
-            page.media_box = [0.0, 0.0, 612.0, 792.0];
-            page.md = Some(text.to_string());
+            let mut page = Self {
+                media_box: [0.0, 0.0, 612.0, 792.0],
+                md: Some(text.to_string()),
+                ..Self::default()
+            };
             for (i, ch) in text.chars().enumerate() {
                 page.chars.push(SourceChar::new(
                     ch,
@@ -1208,6 +1210,7 @@ pub(crate) mod fake {
         }
 
         /// Embedded image with a known placement bbox (PDF points).
+        #[allow(dead_code)] // Test fixture builder kept for cases that place an image.
         pub fn with_image_at(mut self, img: image::DynamicImage, rect: Rect) -> Self {
             self.images.push(img);
             self.image_bboxes.push(Some(rect));
@@ -1219,6 +1222,7 @@ pub(crate) mod fake {
             self
         }
 
+        #[allow(dead_code)] // Test fixture builder kept for cases that supply a source table.
         pub fn with_table(mut self, rect: Rect, table: SourceTable) -> Self {
             self.tables.push((rect, table));
             self
@@ -1470,7 +1474,7 @@ mod structured_math_tests {
         let mut offsets = vec![0usize];
         for (index, object) in objects.iter().enumerate() {
             offsets.push(pdf.len());
-            write!(&mut pdf, "{} 0 obj\n", index + 1).unwrap();
+            writeln!(&mut pdf, "{} 0 obj", index + 1).unwrap();
             pdf.extend_from_slice(object);
             pdf.extend_from_slice(b"\nendobj\n");
         }
@@ -1478,7 +1482,7 @@ mod structured_math_tests {
         write!(&mut pdf, "xref\n0 {}\n", offsets.len()).unwrap();
         pdf.extend_from_slice(b"0000000000 65535 f \n");
         for offset in offsets.iter().skip(1) {
-            write!(&mut pdf, "{offset:010} 00000 n \n").unwrap();
+            writeln!(&mut pdf, "{offset:010} 00000 n ").unwrap();
         }
         write!(
             &mut pdf,

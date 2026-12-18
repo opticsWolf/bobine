@@ -10,7 +10,7 @@
 
 use std::path::Path;
 
-use image::{DynamicImage, GenericImageView};
+use image::DynamicImage;
 use ndarray::{Array4, s};
 use ort::{inputs, session::Session};
 use tracing::info;
@@ -92,8 +92,8 @@ fn letterbox_geometry(orig_w: u32, orig_h: u32, max_side: u32) -> (f32, f32, f32
     if max_side == 0 {
         // Native resolution: no resize, pad each side up to a stride-32 multiple.
         let stride = 32u32;
-        let cw = (orig_w + stride - 1) / stride * stride;
-        let ch = (orig_h + stride - 1) / stride * stride;
+        let cw = orig_w.div_ceil(stride) * stride;
+        let ch = orig_h.div_ceil(stride) * stride;
         let pad_w = ((cw - orig_w) as f32) / 2.0;
         let pad_h = ((ch - orig_h) as f32) / 2.0;
         return (1.0, pad_w, pad_h, cw, ch);
@@ -175,6 +175,7 @@ impl RapidLayout {
     /// 1. `character` metadata (RapidOCR-style, one label per line).
     /// 2. Ultralytics YOLO `names` metadata (`"{0: 'title', 1: 'plain text',
     ///    ...}"`) - how DocLayout-YOLO exports carry their class names.
+    ///
     /// Returns None when neither yields a non-empty list, letting the caller
     /// fall back to the DocStructBench defaults.
     fn read_labels(session: &Session) -> Option<Vec<String>> {
@@ -353,7 +354,7 @@ impl RapidLayout {
         let scale = if self.max_side == 0 {
             1.0
         } else {
-            self.max_side as f32 / orig_w.max(orig_h) as f32
+            self.max_side as f32 / orig_w.max(orig_h)
         };
 
         for (x0, y0, x1, y1, _conf, _) in &mut detections {
@@ -456,7 +457,6 @@ fn preprocess(img: &DynamicImage, max_side: u32) -> Result<Array4<f32>> {
 /// no pad), /255, RGB CHW. Mirrors the upstream `inference.yml`
 /// (Resize keep_ratio=false, NormalizeImage mean 0/std 1).
 fn preprocess_detr(img: &DynamicImage) -> Result<Array4<f32>> {
-    use image::GenericImageView;
     let resized = image::imageops::resize(
         img,
         DETR_INPUT_SIZE,

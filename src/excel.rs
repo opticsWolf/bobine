@@ -83,10 +83,6 @@ impl SheetData {
             rows,
         }
     }
-
-    fn is_empty(&self) -> bool {
-        self.rows.iter().all(|r| r.iter().all(CellData::is_empty))
-    }
 }
 
 /// A workbook: per-sheet grids plus the assembled markdown.
@@ -222,7 +218,7 @@ fn trim_empty_trailing_rows(rows: &mut Vec<Vec<CellData>>) {
     }
 }
 
-fn rectangularize(rows: &mut Vec<Vec<CellData>>) {
+fn rectangularize(rows: &mut [Vec<CellData>]) {
     let width = rows.iter().map(Vec::len).max().unwrap_or(0);
     for row in rows.iter_mut() {
         while row.len() < width {
