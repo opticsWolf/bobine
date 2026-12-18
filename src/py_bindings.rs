@@ -9,7 +9,7 @@ use crate::config::{
 };
 use crate::converter::{HybridConverter, ProgressHooks};
 
-#[pyclass(eq, eq_int, name = "ImageMode")]
+#[pyclass(eq, eq_int, from_py_object, name = "ImageMode")]
 #[derive(Clone, PartialEq)]
 pub enum PyImageMode {
     Link,
@@ -34,7 +34,7 @@ impl From<ImageMode> for PyImageMode {
     }
 }
 
-#[pyclass(eq, eq_int, name = "RoutingMode")]
+#[pyclass(eq, eq_int, from_py_object, name = "RoutingMode")]
 #[derive(Clone, PartialEq)]
 pub enum PyRoutingMode {
     Never,
@@ -65,13 +65,13 @@ impl From<RoutingMode> for PyRoutingMode {
     }
 }
 
-#[pyclass(eq, eq_int, name = "FormulaBackend")]
+#[pyclass(eq, eq_int, from_py_object, name = "FormulaBackend")]
 #[derive(Clone, PartialEq)]
 pub enum PyFormulaBackend {
     TexTeller,
 }
 
-#[pyclass(eq, eq_int, name = "ModelPrecision")]
+#[pyclass(eq, eq_int, from_py_object, name = "ModelPrecision")]
 #[derive(Clone, PartialEq)]
 pub enum PyModelPrecision {
     Fp32,
@@ -80,14 +80,14 @@ pub enum PyModelPrecision {
 
 /// Formula-recognizer weight selection: `Fp32` (accurate, default) or
 /// `Int8` (compact memory footprint, minor typographic drift possible).
-#[pyclass(eq, eq_int, name = "ModelQuantization")]
+#[pyclass(eq, eq_int, from_py_object, name = "ModelQuantization")]
 #[derive(Clone, PartialEq)]
 pub enum PyModelQuantization {
     Fp32,
     Int8,
 }
 
-#[pyclass(eq, eq_int, name = "TableBackend")]
+#[pyclass(eq, eq_int, from_py_object, name = "TableBackend")]
 #[derive(Clone, PartialEq)]
 pub enum PyTableBackend {
     Slanet,
@@ -115,7 +115,7 @@ impl From<TableBackend> for PyTableBackend {
     }
 }
 
-#[pyclass(name = "ConverterConfig")]
+#[pyclass(from_py_object, name = "ConverterConfig")]
 #[derive(Clone)]
 pub struct PyConverterConfig {
     inner: ConverterConfig,
@@ -181,6 +181,7 @@ impl PyConverterConfig {
         max_formula_attachment_bytes = 1048576usize,
         document_timeout_secs = None,
     ))]
+    #[allow(clippy::too_many_arguments)] // Flat Python constructor mirrors ConverterConfig's fields.
     fn new(
         extract_images: bool,
         append_unreferenced_images: bool,
@@ -608,7 +609,7 @@ impl PyHybridConverter {
     }
 
     /// Convert one document and return the selected outputs plus the run's
-    /// report (0.11, rung 4; rung 6 adds `outputs`).
+    /// report (0.11.0; `outputs` selects the exporters).
     ///
     /// `outputs` selects which keys beside the report are returned:
     /// `"markdown"` (the default when `outputs` is None), `"ir"` (the
@@ -620,6 +621,7 @@ impl PyHybridConverter {
     /// over the size limit raises, and `work_dir` is created if missing.
     /// Same progress hooks. Raises the way the other convert methods do.
     #[pyo3(signature = (path, work_dir, should_continue=None, on_page=None, on_phase=None, outputs=None))]
+    #[allow(clippy::too_many_arguments)] // PyO3 injects `py` plus the Python-visible arguments.
     fn convert_document<'py>(
         &mut self,
         py: Python<'py>,
@@ -674,7 +676,7 @@ impl PyHybridConverter {
             .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
     }
 
-    /// Convert an in-memory document (0.11, rung 2).
+    /// Convert an in-memory document (0.11.0).
     ///
     /// `name` is the extension hint and the `<stem>.md` name JATS stages under
     /// `work_dir`; JATS and text convert from bytes today, every other format
@@ -756,6 +758,7 @@ impl PyHybridConverter {
     /// caller in the stack serialises (okfgraph's lock, the host's
     /// per-settings lock).
     #[pyo3(signature = (path, output_dir, lint_callback=None, should_continue=None, on_page=None, on_phase=None))]
+    #[allow(clippy::too_many_arguments)] // PyO3 injects `py` plus the Python-visible arguments.
     fn ingest_document<'py>(
         &mut self,
         py: Python<'py>,
@@ -888,7 +891,7 @@ impl PyJatsDocument {
     }
 }
 
-/// Which parser a file gets (0.11, rung 2).
+/// Which parser a file gets (0.11.0).
 ///
 /// The same decision `convert()` makes: content first (`%PDF-` magic, ZIP or
 /// OLE2 container, JATS `<article>` root), extension as the tie-breaker. The
@@ -1233,6 +1236,7 @@ fn hooks_from<'a>(cbs: &PyCallbacks<'a>) -> ProgressHooks<'a> {
 
 #[pyfunction]
 #[pyo3(signature = (path, output_dir, config=None, lint_callback=None, should_continue=None, on_page=None, cache_dir=None, on_phase=None))]
+#[allow(clippy::too_many_arguments)] // PyO3 injects `py` plus the Python-visible arguments.
 fn ingest_document<'py>(
     py: Python<'py>,
     path: &str,
@@ -1276,8 +1280,7 @@ fn ingest_document<'py>(
     Ok(PyConvertedDocument { inner: doc })
 }
 
-/// One document -> the selected outputs plus the run's report (0.11, rung 4;
-/// rung 6 adds `outputs`).
+/// One document -> the selected outputs plus the run's report (0.11.0).
 ///
 /// The module-level `HybridConverter.convert_document`: build a converter
 /// from `config` (default when omitted), convert `path` into `work_dir`, and
@@ -1290,6 +1293,7 @@ fn ingest_document<'py>(
 /// convert functions apply.
 #[pyfunction]
 #[pyo3(signature = (path, work_dir, config=None, cache_dir=None, should_continue=None, on_page=None, on_phase=None, outputs=None))]
+#[allow(clippy::too_many_arguments)] // PyO3 injects `py` plus the Python-visible arguments.
 fn convert_document<'py>(
     py: Python<'py>,
     path: &str,
@@ -1388,6 +1392,7 @@ fn convert_directory(
     config: Option<&PyConverterConfig>,
     lint_callback: Option<Bound<'_, PyAny>>,
 ) -> PyResult<Vec<PyConvertedDocument>> {
+    let _ = py;
     let lint_fn = lint_callback.map(|f| {
         move |md: &str| -> crate::error::Result<LintOutcome> {
             let res = f
@@ -1443,17 +1448,17 @@ fn bootstrap_runtime_py<'py>(
 ) -> PyResult<Bound<'py, pyo3::types::PyDict>> {
     let hints = collect_hints(hints);
     let report = crate::runtime::bootstrap(&hints);
-    if report.source != "env" {
-        if let Some(dylib) = report.dylib.as_deref() {
-            let os = py.import("os")?;
-            os.getattr("environ")?.set_item("ORT_DYLIB_PATH", dylib)?;
-            // Windows: let the GPU build resolve the CUDA provider DLLs
-            // that sit beside the runtime.
-            if let Ok(add) = os.getattr("add_dll_directory") {
-                if let Some(parent) = std::path::Path::new(dylib).parent() {
-                    let _ = add.call1((parent.to_string_lossy().into_owned(),));
-                }
-            }
+    if report.source != "env"
+        && let Some(dylib) = report.dylib.as_deref()
+    {
+        let os = py.import("os")?;
+        os.getattr("environ")?.set_item("ORT_DYLIB_PATH", dylib)?;
+        // Windows: let the GPU build resolve the CUDA provider DLLs
+        // that sit beside the runtime.
+        if let Ok(add) = os.getattr("add_dll_directory")
+            && let Some(parent) = std::path::Path::new(dylib).parent()
+        {
+            let _ = add.call1((parent.to_string_lossy().into_owned(),));
         }
     }
     report_to_py(py, report)
