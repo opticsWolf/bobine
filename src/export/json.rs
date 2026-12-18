@@ -1,8 +1,8 @@
-//! JSON document exporter for the IR (0.11, rung 6).
+//! JSON document exporter for the IR (0.11.0).
 //!
 //! The exported document is a small versioned envelope: top-level `schema`
 //! (`"bobine-ir"`) and `version` (`1`), then the [`ConvertedIr`] under `ir`.
-//! Node ids use the rung-5 `#/kind/n` pointer strings. See
+//! Node ids use the `#/kind/n` pointer strings. See
 //! `docs/ir_json.md` for the shape and a complete example.
 
 use serde_json::Value;

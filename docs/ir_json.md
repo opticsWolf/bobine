@@ -1,4 +1,4 @@
-# `bobine-ir` JSON document (0.11)
+# `bobine-ir` JSON document (0.11.0)
 
 `bobine::export::json` exports a `ConvertedIr` as a small versioned envelope:
 

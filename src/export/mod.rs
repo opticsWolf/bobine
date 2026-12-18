@@ -1,7 +1,7 @@
-//! Exporters for the document IR (0.11).
+//! Exporters for the document IR (0.11.0).
 //!
-//! Rung 5 provides the Markdown renderer; rung 6 adds JSON and chunk
-//! exporters on the same [`ConvertedIr`](crate::ir::ConvertedIr).
+//! Markdown, JSON and chunk exporters all read the same
+//! [`ConvertedIr`](crate::ir::ConvertedIr).
 
 pub mod chunks;
 pub mod json;

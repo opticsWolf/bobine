@@ -25,7 +25,7 @@ flows, and the non-obvious invariants.
 - No RapidLaTeXOCR: TexTeller replaced it (5× faster per crop, better
   accuracy; costs ~1 GB more RAM).
 - No CUDA-version coupling: `ort` uses `load-dynamic`; point
-  `ORT_DYLIB_PATH` at any modern onnxruntime (≥1.19), CUDA included.
+  `ORT_DYLIB_PATH` at any modern onnxruntime (≥1.28), CUDA included.
 
 ---
 
@@ -35,13 +35,19 @@ flows, and the non-obvious invariants.
 src/
 ├── lib.rs            crate root, re-exports
 ├── config.rs         ConverterConfig (Routing/Runtime/Render/Model/Text/
-│                     Provider groups, #[serde(flatten)] — wire format
+│                     Provider/Health/Math groups, #[non_exhaustive] with
+│                     with_* builders, #[serde(flatten)] — wire format
 │                     unchanged), RoutingMode, FormulaBackend, ModelPrecision,
 │                     ModelQuantization, ImageMode (Link/EmbedBase64) +
 │                     RenderOpts.image_mode/max_embed_bytes/preserve_layout;
 │                     Device/Precision vocabulary + runtime_plan() (pure:
 │                     the CUDA state is an argument)
 ├── error.rs          BobineError enum
+├── format.rs         InputFormat: content-first detection (magic/ZIP/OLE2/
+│                     JATS root), the one dispatch decision
+├── report.rs         RunStatus / IssueKind / Stage / StageTiming /
+│                     ConversionReport / ConvertedOutput
+├── progress.rs       Phase / PhaseEvent progress contract
 ├── engine.rs         OnnxEngine — lazy model manager
 │                     (TexTeller/Layout/OCR/Table/POTATR slots + provider
 │                     resolution + model_status)
@@ -72,7 +78,7 @@ src/
 ├── pdf_math_raw.rs   Bounded raw-object lookup for formula /AF, /A, /Alt, /NS
 ├── math_render.rs    Optional cached KaTeX validation / markup export
 ├── input_limits.rs   Shared path and in-memory source-size checks
-├── ir.rs             Document IR (0.11 rung 5): ConvertedIr / Node / NodeId /
+├── ir.rs             Document IR (0.11.0): ConvertedIr / Node / NodeId /
 │                     Item / Provenance / BBox / PageRender; numeric ids
 │                     (JSON `#/texts/3`-style pointers on serde)
 ├── export/           Exporters over the IR: markdown.rs is the byte-exact
@@ -149,7 +155,7 @@ Routing signals (mirroring the Python heuristics):
   U+1D400–1D7FF, …) above `math_char_threshold`.
 - **Scanned**: fewer than `scanned_text_threshold` chars + page has images.
 
-### IR alongside Markdown (0.11 rung 5)
+### IR alongside Markdown (0.11.0)
 
 ```
 converter (String path stays source of truth)
@@ -168,15 +174,14 @@ converter (String path stays source of truth)
          → export::chunks::to_chunks(&ir, &opts)   (heading path/pages/source)
 ```
 
-The IR is built alongside the existing `String` conversion, never replacing
-it in this rung: `convert`, `convert_bytes`, `convert_document` and the
-ingest pipeline return exactly what they did before. Per-page transforms that
+The IR is built alongside the existing `String` conversion; conversion
+return values stay the same and the Markdown stays byte-identical. Per-page transforms that
 happen after region dispatch (structured-math splices, heading promotion, code
 fences, gallery sources) are recorded in `PageRender` entries; page joining,
 embedded-math tail and `promote_document_title` are fields on `ConvertedIr`,
 so `export::markdown::render_markdown` needs no converter state.
 
-### Exporters (0.11 rung 6)
+### Exporters (0.11.0)
 
 ```
 ConvertedIr ──► export::markdown::render_markdown  (byte-exact Markdown)
@@ -218,16 +223,24 @@ bobine convert <input> [--to md,json,chunks] [-o <out_dir>] [--config <file>]
 `--config` loads a flat `ConverterConfig` JSON or TOML file (by extension,
 else either is tried) and validates it.
 
-### `convert()` dispatch
+### `convert()` / `convert_document()` dispatch
 
-| Extension | Path |
+`InputFormat::detect(path)` (content first, extension as tie-breaker — see
+`src/format.rs`) is the one parser decision shared by `convert`,
+`convert_document`, `convert_to_markdown_with`, `is_supported`, the ingest
+pipeline and `convert_bytes`:
+
+| Detected `InputFormat` | Path |
 |---|---|
-| `.pdf` | `convert_pdf` |
-| `.docx .xlsx .pptx .doc .xls .ppt` | `convert_office_staged` (md + staged pictures) |
-| anything else | `convert_text`: binary sniff, then raw UTF-8 read |
+| `Pdf` (`%PDF-` magic, or a `.pdf` with missing magic) | `convert_pdf_source` (routing modes) |
+| `Docx` / `Xlsx` / `Pptx` / `Doc` / `Xls` / `Ppt` (ZIP/OLE2 named by extension, or extension fallback) | `convert_office_staged` (md + staged pictures) |
+| `Jats` (`.xml` / `.jats` with an `<article>` root) | `convert_jats_str` |
+| `Text` (everything else that is UTF-8; binary refused) | `convert_text`: binary sniff, then raw UTF-8 read |
 
-The text fallback sniffs the first 512 bytes with `binaryornot-rs`
-(content-only — the extension already had its say in the dispatch). A
+`convert_bytes(name, bytes, work_dir, hooks)` uses `InputFormat::detect_bytes`
+for in-memory JATS and text; other formats ask for a path. The text fallback
+sniffs the first 512 bytes with `binaryornot-rs` (content-only — the extension
+already had its say in the dispatch). A
 binary file under a text-ish extension fails fast with
 `UnsupportedFormat("binary file, not text: …")` instead of a raw
 "invalid UTF-8" I/O error; an empty file is text and converts to `""`.
@@ -367,9 +380,10 @@ expert override (`policy = "explicit"`):
 
 `precision` (`auto` / `fp32` / `fp16` / `int8`) maps onto
 `model_precision` / `model_quantization` and is authoritative when set;
-`q8` is refused by name (no such artifact). `describe()` reports the plan
-per pass with `policy` (`auto-cuda`, `auto-cpu`, `cpu-pinned`, `cpu`,
-`cuda`, `explicit`), and `providers = None` for an auto-CUDA slot until a
+`q8` is refused by name (no such artifact). Python's `describe()` (Rust:
+`HybridConverter::runtime_report()`) reports the plan per pass with `policy`
+(`auto-cuda`, `auto-cpu`, `cpu-pinned`, `cpu`, `cuda`, `explicit`), and
+`providers = None` for an auto-CUDA slot until a
 session lands — probing CUDA to describe a future load would load the
 runtime for nothing.
 
@@ -589,7 +603,7 @@ resolve the pin through embroider's shared surface (`cache_info_files`
 APIs only, every existing call site untouched; 0.9 additionally *adopts*
 the locator and `prepare_cuda_dirs`)
 (crates.io — same crate OKFgraph's embeddings use). The one external
-binary contract is **onnxruntime itself**: `ort` 2.0-rc requires ≥1.19; a
+binary contract is **onnxruntime itself**: `ort` 2.0-rc requires ≥1.28; a
 stale system DLL fails at session creation with a clear `BadVersion`
 error. Set `ORT_DYLIB_PATH` explicitly in CI/dev (e.g. the venv's
 `onnxruntime/capi/onnxruntime.dll`).
@@ -614,7 +628,7 @@ Three layers:
 3. **Python bindings** (`python/tests/`, standard-library `unittest`, no
    pytest, no models): a fresh interpreter keeps `onnxruntime` out of
    `sys.modules` and still finds the library; the device/precision words,
-   their resolution and `describe()`; the warm converter (`ingest_document`
+   their resolution and `describe()` / `runtime_report()`; the warm converter (`ingest_document`
    across several files, `close()`/`with`, use-after-close); the host's
    pool rules and every route against a stub converter, plus one real
    model-free conversion through `python -m bobine.serve`; that

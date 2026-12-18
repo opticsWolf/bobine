@@ -6,7 +6,7 @@
 [![PyPI](https://img.shields.io/pypi/v/bobine)](https://pypi.org/project/bobine/)
 [![Python](https://img.shields.io/badge/python-3.10+-blue?logo=python&logoColor=white)](https://pypi.org/project/bobine/)
 [![Rust](https://img.shields.io/badge/rust-1.88%2B-orange?logo=rust)](https://www.rust-lang.org)
-[![onnxruntime](https://img.shields.io/badge/onnxruntime-%E2%89%A51.19-blue)](https://onnxruntime.ai)
+[![onnxruntime](https://img.shields.io/badge/onnxruntime-%E2%89%A51.28-blue)](https://onnxruntime.ai)
 [![CI](https://github.com/opticsWolf/bobine/actions/workflows/ci.yml/badge.svg)](https://github.com/opticsWolf/bobine/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-Apache--2.0_OR_MIT-green)](https://github.com/opticsWolf/bobine/blob/main/LICENSE)
 [![Website](https://img.shields.io/badge/website-bobine-blue)](https://opticswolf.github.io/bobine/)
@@ -21,7 +21,7 @@
 - [Formula OCR](#formula-ocr) · [OCR batching](#ocr-batching)
 - [Office documents](#office-documents) · [Output contract](#output-contract)
 - [Format detection](#format-detection)
-- [Document IR (0.11)](#document-ir-011)
+- [Document IR (0.11.0)](#document-ir-0110) · [Exporters (0.11.0)](#exporters-0110) · [CLI](#cli-optional-cli-feature)
 - [Module layout](#module-layout) · [Testing](#testing)
 - [Docs](#docs) · [License](#license)
 
@@ -202,7 +202,8 @@ and `precision="auto|fp32|fp16|int8"`, the same words embroider and
 okfgraph accept (`bobine.DEVICES` / `bobine.PRECISIONS` list them).
 `auto` keeps each slot's measured policy; `cuda` puts every pass on the
 GPU, including the table slots that are CPU-pinned by default.
-`conv.describe()` reports the resolved plan per pass.
+`conv.describe()` (Python; Rust `HybridConverter::runtime_report()`) reports
+the resolved plan per pass.
 
 `document_timeout_secs` (Rust `RuntimeOpts::with_document_timeout_secs`,
 Python `ConverterConfig(document_timeout_secs=...)`) caps one PDF run: once it
@@ -237,6 +238,10 @@ src/
 ├── engine.rs         OnnxEngine (lazy model manager: TexTeller/Layout/OCR/Table/POTATR)
 ├── converter.rs      HybridConverter (core PDF/Office pipeline + binary-sniffed text fallback)
 ├── format.rs         InputFormat — magic/ZIP/OLE2/JATS detection, the one dispatch decision
+├── report.rs         RunStatus · IssueKind · Stage · StageTiming · ConversionReport · ConvertedOutput
+├── ir.rs             ConvertedIr · Node · NodeId · Item · Provenance · BBox · PageRender
+├── export/           Exporters over the IR: markdown.rs (byte-exact renderer), json.rs (bobine-ir envelope), chunks.rs
+├── cli.rs            Optional `bobine convert` binary (feature `cli`)
 ├── tex_teller.rs     TexTeller ONNX — ViT encoder → RoBERTa decoder
 ├── rapid_layout.rs   PP-DocLayout_plus-L page layout analysis (RT-DETR)
 ├── rapid_ocr.rs      PaddleOCR det + rec (DBNet / CRNN, CTC decode)
@@ -254,10 +259,11 @@ src/
 ├── tables.rs         HTML table → GFM pipe-table converter
 ├── excel.rs          Excel workbooks → per-sheet csv/json/md
 ├── office_images.rs  Office picture staging (IR walk + package fallback)
-├── assets.rs         okf-asset://\ staging store
+├── assets.rs         okf-asset:// staging store
 ├── documents.rs      ConvertedDocument + frontmatter
 ├── runtime.rs        ONNX Runtime discovery (embroider's locator, once per process)
-├── pipeline.rs       ingest_document / ingest_with_converter (warm) / ProgressHooks
+├── hub_cache.rs      Pinned HuggingFace hub-cache fetch/cache probe (embroider shared surface)
+├── pipeline.rs       ingest_document / ingest_with_converter (warm) / convert_directory
 ├── progress.rs       Phase / PhaseEvent — the (phase, event) progress contract
 ├── error.rs          BobineError
 └── py_bindings.rs    PyO3 surface (behind the extension-module feature)
@@ -358,9 +364,10 @@ run went (`success`, `partial_success` or `cancelled`, pages per routing path,
 a per-page issue for every ONNX fallback, image-extraction failure,
 unreadable tagged math or document timeout, and per-stage timings for the page
 stages that ran), and `gate_stats()` gives the render-gate counters. Rust
-callers who want both halves at once use `convert_document(...)`
-(`ConvertedOutput { markdown, report }`; Python `convert_document` returns the
-same pair as one dict); `last_report()` stays the way to ask again afterwards.
+callers who want Markdown, report and IR at once use `convert_document(...)`
+(`ConvertedOutput { markdown, report, ir }`; Python `convert_document` returns
+the report plus the selected outputs as one dict); `last_report()` stays the way
+to ask again afterwards.
 All of them describe the most recent run only. KaTeX validation is enabled in the
 published Python wheels; it is opt-in for Rust builds with `math-validate`.
 Rust callers can opt into `math-export` and use `render_math_markup` to render
@@ -395,19 +402,19 @@ are gallery-appended when extraction is enabled.
 
 ## Structured sources (JATS)
 
-Publisher full-text XML (`.xml` / `.jats`) routes to `convert_jats`
-(no ONNX needed): presentation MathML → LaTeX via `mml.rs` (fused
-`$…$` inline, `$$tex \tag{N}$$` display), real JATS tables → GFM
-pipes, figures as `![alt](href)` with remote URLs preserved, sections
-as headings. Returns `JatsDocument { md_path, title, n_formulas,
-n_figures, n_tables }`; Python: `bobine.convert_jats` /
-`converter.convert_jats`. Folder ingest picks up `.xml` / `.jats` files
-whose root element is `<article>` and skips other XML. See the
+Publisher full-text XML (`.xml` / `.jats` whose root element is `<article>`)
+routes to `convert_jats` (no ONNX needed): presentation MathML → LaTeX via
+`mml.rs` (fused `$…$` inline, `$$tex \tag{N}$$` display), real JATS tables →
+GFM pipes, figures as `![alt](href)` with remote URLs preserved, sections as
+headings. Returns `JatsDocument { md_path, title, n_formulas, n_figures,
+n_tables }`; Python: `bobine.convert_jats` / `converter.convert_jats`. Folder
+ingest picks up `.xml` / `.jats` files whose root element is `<article>` and
+skips other XML (a non-article `.xml` converts as UTF-8 text through
+`convert()`). See the
 [proposal](https://github.com/opticsWolf/bobine/blob/main/docs/proposal_jats_mml.md)
-for the P-A→P-D ladder (sanitizer, benchmark harness, okfgraph/gossamer
-phases).
+for the design notes and fixture history.
 
-## Document IR (0.11)
+## Document IR (0.11.0)
 
 Every conversion builds a structured `ConvertedIr` alongside the Markdown
 string. Fast, surgical, attached-JATS and non-PDF routes emit one
@@ -432,7 +439,7 @@ let out = conv.convert_document(
 assert_eq!(render_markdown(&out.ir), out.markdown);
 ```
 
-## Exporters (0.11)
+## Exporters (0.11.0)
 
 Three projections of the same IR ship in `bobine::export` (also re-exported
 at the crate root):

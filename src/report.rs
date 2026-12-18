@@ -79,7 +79,7 @@ impl IssueKind {
     }
 }
 
-/// One measured stage of the page pipeline (0.11, rung 3).
+/// One measured stage of the page pipeline (0.11.0).
 ///
 /// The full-structure page function is a sequence of `prepare`,
 /// `structured_math`, `gate`, `layout`, `table_prepass`, `region_dispatch` and
@@ -228,8 +228,8 @@ impl ConversionReport {
     }
 }
 
-/// One conversion's Markdown together with the report it produced (0.11,
-/// rung 4) and its document IR (rung 5).
+/// One conversion's Markdown together with the report it produced and its
+/// document IR (0.11.0).
 ///
 /// Returned by
 /// [`HybridConverter::convert_document`](crate::converter::HybridConverter::convert_document),
@@ -248,7 +248,7 @@ pub struct ConvertedOutput {
     /// What the run that produced `markdown` did: status, page counters,
     /// page issues and per-stage timings.
     pub report: ConversionReport,
-    /// The document IR the markdown was rendered from (rung 5).
+    /// The document IR the markdown was rendered from (0.11.0).
     pub ir: ConvertedIr,
 }
 

@@ -1,4 +1,4 @@
-//! Document intermediate representation (0.11, rung 5).
+//! Document intermediate representation (0.11.0).
 //!
 //! A conversion produces a [`ConvertedIr`]: a flat reading-order list of
 //! [`Node`]s plus the small amount of document-level render data Markdown
@@ -7,9 +7,9 @@
 //! [`Item::PageText`] per page (or per document); the full-structure route
 //! contributes typed nodes from region dispatch.
 //!
-//! The Markdown renderer lives in [`crate::export::markdown`]. Rung 6 adds
-//! JSON and chunk exporters on top of this model; until then the Markdown
-//! string remains the source of truth and the IR is built alongside it.
+//! The Markdown renderer lives in [`crate::export::markdown`]; JSON and
+//! chunk exporters live beside it in [`crate::export`]. The Markdown string
+//! remains the source of truth and the IR is built alongside it.
 
 use serde::de;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -47,7 +47,7 @@ pub struct Provenance {
 /// counter in the low 29 bits); in JSON it is a JSON-pointer-style string
 /// such as `#/texts/3`, `#/tables/0`, `#/formulas/1` or `#/pictures/2`.
 /// Rust code works with the numeric newtype; the string form exists only on
-/// the serialization boundary (rung 6's JSON exporter).
+/// the serialization boundary (the JSON exporter).
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct NodeId(u32);
@@ -205,7 +205,7 @@ pub struct PageRender {
     pub gallery: Vec<String>,
 }
 
-/// One converted document in IR form (0.11, rung 5).
+/// One converted document in IR form (0.11.0).
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ConvertedIr {

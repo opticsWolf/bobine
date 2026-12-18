@@ -22,14 +22,13 @@ pip install "bobine[gpu]"   # onnxruntime-gpu + NVIDIA CUDA/cuDNN wheels
 
 GPU note: the `gpu` extra must include the `[cuda,cudnn]` wheels (it does —
 a bare `onnxruntime-gpu` ships no `cudnn64_9.dll` and its CUDA EP dies at
-the first Conv node, falling back silently). `import bobine` preloads the
-NVIDIA DLLs into the process so the engine's direct library load resolves
-them; verified live (pip ORT 1.30.0 + RTX 3090: scanned page OCR 28 → 883
-chars). Never install both `onnxruntime` and `onnxruntime-gpu` (same module
-name).
+the first Conv node, falling back silently). `import bobine` puts the CUDA
+and cuDNN DLL folders on `PATH` (`runtime_info()["cuda_dirs"]`), so the
+engine's direct library load resolves them. Never install both `onnxruntime`
+and `onnxruntime-gpu` (same module name).
 
 Requirements: Rust toolchain (1.88+, edition 2024), maturin ≥1.7, and a
-modern onnxruntime (≥1.19) discoverable by `ort`. Python 3.10+
+modern onnxruntime (≥1.28) discoverable by `ort`. Python 3.10+
 (prebuilt wheels for CPython 3.10–3.14 on manylinux x86_64, Windows x64
 and macOS arm64 — other platforms, arm64 Linux included, fall back to the
 sdist, which needs the Rust toolchain above):
@@ -88,7 +87,7 @@ let out = conv.convert_document(
 println!("{:?} {} pages", out.report.status, out.report.pages_done);
 ```
 
-## Document IR and exporters (0.11)
+## Document IR and exporters (0.11.0)
 
 Each conversion also builds a `bobine::ConvertedIr`: `ConvertedOutput::ir`
 carries it with the markdown and report, and `HybridConverter::last_ir()`
@@ -153,18 +152,41 @@ out = conv.convert_document("paper.pdf", "/tmp/out", outputs=("ir", "chunks"))
 print(out["ir"]["schema"], out["chunks"][0]["heading_path"])
 ```
 
+## Format detection and in-memory input (0.11.0)
+
+`InputFormat::detect(path)` / `InputFormat::detect_bytes(name, bytes)` in Rust
+(Python: `bobine.detect_format(path)`) is the one parser decision shared by
+`convert()`, `is_supported()`, the ingest pipeline and `convert_bytes()`.
+Content first — `%PDF-` magic, a ZIP or OLE2 container named by its extension,
+a JATS `<article>` root for `.xml`/`.jats` — with the extension as the
+tie-breaker; everything else is UTF-8 text unless it is binary, which raises
+`UnsupportedFormat`. A `.pdf` with missing magic stays on the PDF route so the
+backend reports its own parse error.
+
+```python
+bobine.detect_format("paper.pdf")          # "pdf"
+bobine.detect_format("feed.xml")           # "text" (root is not <article>)
+md = conv.convert_bytes("note.txt", b"hello", work_dir="/tmp/out")
+```
+
+`HybridConverter.convert_bytes(name, data, work_dir, on_phase=None)` converts
+JATS and text from memory; every other format asks for a path. The Rust form is
+`HybridConverter::convert_bytes(name, bytes, work_dir, hooks)`.
+
 ## Public API (`import bobine`)
 
 | Symbol | Purpose |
 |---|---|
-| `HybridConverter(config, cache_dir)` | Direct converter: `convert()`, `convert_pdf()`, `convert_document()`, `recognize_formula()`, `ingest_document()`, `describe()`, `close()` |
-| `HybridConverter.convert_document(path, work_dir, ..., outputs=None)` | Report **and** selected outputs in one call: report keys (`status`, `pages_*`, `issues`, `stage_timings`) plus `"markdown"` (default), `"ir"` (bobine-ir JSON dict), `"chunks"` (chunk dicts). The preferred convert call (0.11) |
+| `HybridConverter(config, cache_dir)` | Direct converter: `convert()`, `convert_pdf()`, `convert_bytes()`, `convert_document()`, `recognize_formula()`, `ingest_document()`, `describe()`, `close()` |
+| `HybridConverter.convert_document(path, work_dir, ..., outputs=None)` | Report **and** selected outputs in one call: report keys (`status`, `pages_*`, `issues`, `stage_timings`) plus `"markdown"` (default), `"ir"` (bobine-ir JSON dict), `"chunks"` (chunk dicts). The preferred convert call (0.11.0) |
+| `HybridConverter.convert_bytes(name, data, work_dir, on_phase=None)` | JATS/text from memory (0.11.0); other formats ask for a path |
 | `HybridConverter.ingest_document(path, out, on_page=, should_continue=, on_phase=)` | Full pipeline on a converter you hold: sessions stay warm across files (0.9) |
 | `HybridConverter.close()` / `with` | Release the ONNX sessions; a closed converter refuses work until you build a new one |
-| `HybridConverter.convert_office(path)` | Office → markdown (associated fn, no staging; `convert()` stages) |
+| `HybridConverter.last_report()` | Last run's report dict: status, page counters, issues and `stage_timings` (0.11.0) |
+| `HybridConverter.gate_stats()` | Render-health gate counters for the last run |
 | `HybridConverter.math_source_report()` | Source counts and warnings from the latest PDF conversion |
 | `convert_to_markdown(path, config, work_dir, cache_dir)` | Raw markdown string, one-shot |
-| `convert_document(path, work_dir, config?, cache_dir?, ..., outputs=None)` | One-shot report + selected outputs dict — the same keys `HybridConverter.convert_document()` returns (0.11) |
+| `convert_document(path, work_dir, config?, cache_dir?, ..., outputs=None)` | One-shot report + selected outputs dict — the same keys `HybridConverter.convert_document()` returns (0.11.0) |
 | `convert_excel(path)` | Workbook → `ExcelDocument`: `.markdown`, `.sheet_names`, `.csv_by_sheet`, `.json` |
 | `convert_jats(path, work_dir, config?)` | JATS `.xml`/`.jats` → `JatsDocument` (no models, no ORT; see below) |
 | `HybridConverter.convert_jats(path, work_dir)` | Same, as a converter method |
@@ -175,8 +197,11 @@ print(out["ir"]["schema"], out["chunks"][0]["heading_path"])
 | `ConverterConfig` | Tuning knobs (see table below) |
 | `RoutingMode` | `Never` / `Auto` / `Surgical` / `Always` |
 | `FormulaBackend` | `TexTeller` (only backend) |
+| `TableBackend` | `Slanet` (default) / `Potatr` / `Auto` |
+| `ImageMode` | `Link` (default) / `EmbedBase64` |
 | `ModelPrecision` | `Fp32` / `Fp16` (`*_fp16.onnx`, shipped in the unified repo, 28-29/30 parity) |
 | `ModelQuantization` | `Fp32` (default) / `Int8` (formula weights) |
+| `detect_format(path)` | Parser name (`"pdf"`, `"docx"`, …, `"jats"`, `"text"`) for a path (0.11.0) |
 | `DEVICES` / `PRECISIONS` | The accepted `device` / `precision` words (tuples) |
 | `HybridConverter.describe()` | Per-pass plan: `providers`, `policy`, `precision`, `landed` |
 
@@ -330,8 +355,8 @@ one the session opened with, and `landed` becomes `True`.
 ## Office documents
 
 `.docx` / `.xlsx` / `.pptx` + legacy `.doc` / `.xls` / `.ppt` → markdown via
-`office_oxide` (`convert_office`, or `convert()` by extension). No models
-needed. Embedded pictures stage into `<work_dir>/assets/office/` with content-hash
+`office_oxide` (`HybridConverter::convert_office` in Rust, or `convert()` in
+either language). No models needed. Embedded pictures stage into `<work_dir>/assets/office/` with content-hash
 names and links rewrite to the staged files (unreferenced ones gallery-appended,
 like PDF figures); `ingest_document` promotes them to `okf-asset://`.
 `extract_images: false` leaves the upstream markdown untouched (no staging,

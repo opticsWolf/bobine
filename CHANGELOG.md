@@ -1,30 +1,24 @@
 # Changelog — bobine
 
-## [Unreleased]
+## 0.11.0 — 2026-12-18
 
-The 0.11 ladder's six rungs, the 0.11.0 feature cut. Rung 1 (below,
-"Breaking changes / migration") is the one-time breaking cleanup: the
-flattened config (JSON/TOML) form still parses exactly as before. Rung 2
-("Added" / "Behaviour changes") is additive — no existing public item
-changed shape or meaning. Rung 3 splits the two page functions into named
-stages and reports their wall-clock time: new types and one new report
-field, no output change. Rung 4 adds the result-returning entry point
-(markdown and report from one call) without routing anything differently,
-plus an opt-in per-document timeout (off by default). Rung 5 builds a
-document IR alongside every conversion and projects it back to Markdown
-through `export::markdown::render_markdown`, exposed on `ConvertedOutput::ir`
-and `last_ir()`. Rung 6 adds the JSON and chunk exporters over the IR, an
-optional `cli` feature with a `bobine convert` binary (clap is not compiled
-by default or in the Python wheel), and `outputs=` on Python
-`convert_document`. Goldens stay byte-identical; the behaviour changes are
-in *which* files route to which parser, and each one is listed.
+The 0.11.0 feature release: a cleaner configuration surface, coarse phase
+progress, content-first format detection, per-stage timings, a result-returning
+conversion entry point with an optional per-document timeout, a document IR
+with Markdown / JSON / chunk exporters, and an optional `bobine convert` CLI.
+The one-time breaking cleanup is the `#[non_exhaustive]` configuration and hook
+structs plus their builders (below, "Breaking changes / migration"); the
+flattened JSON/TOML config wire format still parses exactly as before. Goldens
+stay byte-identical; the behaviour changes are in *which* files route to which
+parser, and each one is listed. Implementation history and per-step
+verification live in `docs/release_plan_0.10.4_0.11.md`.
 
 ### Added
 
-- **Exporters (rung 6): `src/export/json.rs`, `src/export/chunks.rs`.**
+- **Exporters: `src/export/json.rs`, `src/export/chunks.rs`.**
   - `export::json::to_json(&ConvertedIr) -> serde_json::Value` and
     `to_json_string(ir, pretty)` emit a versioned envelope
-    `{"schema": "bobine-ir", "version": 1, "ir": {...}}` with the rung-5
+    `{"schema": "bobine-ir", "version": 1, "ir": {...}}` with the
     `#/kind/n` string node ids; `from_json(&Value)` / `from_json_str(&str)`
     parse it back and refuse an unknown schema or version with a clear
     error. Shape and example: `docs/ir_json.md`. Re-exported at the crate
@@ -67,7 +61,7 @@ in *which* files route to which parser, and each one is listed.
     built binary on a text fixture and a fast-path PDF; new
     `python/tests/test_export.py`; CI's Rust test job passes `--features cli`
     and runs `test_cli`.
-- **Document IR skeleton (rung 5): `src/ir.rs`, `src/export/markdown.rs`.**
+- **Document IR: `src/ir.rs`, `src/export/markdown.rs`.**
   Every conversion now also builds a `ConvertedIr` (a reading-order list of
   `Node { id, item, provenance }` plus document-level render data), re-exported
   from the crate root with `ConvertedIr`, `Node`, `NodeId`, `Item`,
@@ -91,14 +85,14 @@ in *which* files route to which parser, and each one is listed.
   `promote_document_title`. `ConvertedOutput` gains `pub ir: ConvertedIr`, and
   `HybridConverter::last_ir(&self) -> &ConvertedIr` returns the last run's IR
   alongside `last_report()`, reset on every run. **The String path stays the
-  source of truth and `convert*` return values are unchanged; no Python API
-  changed in this rung.** Tests assert side-by-side that
+  source of truth and `convert*` return values are unchanged; Python's
+  conversion return values are unchanged.** Tests assert side-by-side that
   `render_markdown(&output.ir) == output.markdown` and that the IR survives a
   JSON round-trip (with string `#/kind/n` ids) inside the existing fast,
   figure, model, office, JATS and text tests (`tests/common/mod.rs`), with
   unit tests for `NodeId` (de)serialization and every `Item` renderer.
 - **`HybridConverter::convert_document(path, work_dir, hooks)` →
-  `ConvertedOutput` (rung 4).** One call returns both halves of a conversion:
+  `ConvertedOutput`.** One call returns both halves of a conversion:
   `ConvertedOutput { markdown, report }` (`#[non_exhaustive]`, `Clone`,
   `Serialize`), where `markdown` is what `convert_to_markdown_with` produces
   for the same source and `report` is the same `ConversionReport`
@@ -124,7 +118,7 @@ in *which* files route to which parser, and each one is listed.
   with `status == "cancelled"`) and `python/tests/test_convert_document.py`
   (method and module function, keys, markdown equal to `convert()` /
   `convert_to_markdown`, cancellation).
-- **`InputFormat` and format detection (rung 2).** `bobine::InputFormat`
+- **`InputFormat` and format detection.** `bobine::InputFormat`
   (`Pdf`, `Docx`, `Xlsx`, `Pptx`, `Doc`, `Xls`, `Ppt`, `Jats`, `Text`) with
   `as_str()`, `is_office()`, `is_spreadsheet()` and the two entry points
   `InputFormat::detect(path)` and `InputFormat::detect_bytes(name, bytes)`.
@@ -157,7 +151,7 @@ in *which* files route to which parser, and each one is listed.
   binary under `.txt`, a PDF under `.txt`, a ZIP under `.txt`, a truncated
   `.pdf`, `detect_bytes` agreeing with `detect` on every fixture, and the
   `convert_bytes` routes; `python/tests/test_source.py` covers the bindings.
-- **Per-stage timings in `ConversionReport` (rung 3).** `bobine::Stage`
+- **Per-stage timings in `ConversionReport`.** `bobine::Stage`
   (`prepare`, `gate`, `structured_math`, `layout`, `table_prepass`,
   `region_dispatch`, `assemble`, `surgical_text_layer`,
   `surgical_formula_boxes`, `surgical_crops`, `surgical_recognize`,
@@ -173,7 +167,7 @@ in *which* files route to which parser, and each one is listed.
   unchanged**: `full_structure_page_markdown` and `surgical_page_markdown` keep
   their signatures and now call the named stages in the order the single body
   ran them, so every fixture's Markdown stays byte-identical.
-- **`RuntimeOpts::document_timeout_secs: Option<f64>` (rung 4).** A wall-clock
+- **`RuntimeOpts::document_timeout_secs: Option<f64>`.** A wall-clock
   budget for one PDF run, in seconds, with `None` (the default) meaning no
   limit; Python spells it `ConverterConfig(document_timeout_secs=...)`, a
   keyword appended last so positional callers keep working. When the budget
@@ -324,11 +318,16 @@ in *which* files route to which parser, and each one is listed.
   # pages completed, assemble started / completed
   ```
 
-- **Issue kinds are unchanged.** `IssueKind` (`ModelFallback`,
-  `StructuredMathUnreadable`, `ImageExtraction`, `Cancelled`) and
-  `PageIssue` keep their 0.10.4 shape: the review found no wrong name, and
-  both types are `#[non_exhaustive]`, so a variant added later is not a
-  breaking change.
+- **Additive changes on already-`#[non_exhaustive]` types.** `IssueKind`
+  gains `Timeout` (`"timeout"`, used when the document timeout stops a run)
+  beside the existing `ModelFallback`, `StructuredMathUnreadable`,
+  `ImageExtraction` and `Cancelled`, and `ConversionReport` gains
+  `stage_timings: Vec<StageTiming>`. Both types were already
+  `#[non_exhaustive]` since 0.10.4, so this is not a breaking change; code
+  that matches `IssueKind` explicitly should add a `Timeout` arm, and
+  consumers can read the new report field. `PageIssue` keeps its shape and
+  `PageIssue::new` constructor. The new `Stage` and `StageTiming` types
+  are `#[non_exhaustive]` too.
 
 ## 0.10.4 — 2026-12-06
 

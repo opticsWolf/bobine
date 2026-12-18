@@ -1,4 +1,4 @@
-//! Chunk exporter for the IR (0.11, rung 6).
+//! Chunk exporter for the IR (0.11.0).
 //!
 //! [`to_chunks`] turns a [`ConvertedIr`] into retrieval-sized Markdown chunks,
 //! each carrying the heading path in force, the source page numbers and the

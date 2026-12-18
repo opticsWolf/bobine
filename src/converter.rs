@@ -1680,7 +1680,7 @@ pub struct HybridConverter {
     closed: bool,
     /// Where this run's [`Phase::LoadModels`] pair stands (0.11).
     models_phase: ModelsPhase,
-    /// Document IR for the last conversion run (0.11, rung 5), read through
+    /// Document IR for the last conversion run (0.11.0), read through
     /// [`HybridConverter::last_ir`]. Reset per run like `last_report`.
     last_ir: ConvertedIr,
     /// Per-family [`NodeId`] counters for `last_ir` (reset with it).
@@ -1740,7 +1740,7 @@ impl HybridConverter {
     }
 
     /// Convert one document and return its markdown together with the run's
-    /// report (0.11, rung 4).
+    /// report (0.11.0).
     ///
     /// The canonical entry point: the pipeline entry-point guards (an open
     /// converter, an existing source inside the size limit, `work_dir`
@@ -1897,7 +1897,7 @@ impl HybridConverter {
         &self.last_report
     }
 
-    /// The document IR of the last conversion run (0.11, rung 5).
+    /// The document IR of the last conversion run (0.11.0).
     ///
     /// Built alongside the Markdown on every route: one
     /// [`Item::PageText`](crate::ir::Item::PageText) per page on the fast and
@@ -3001,7 +3001,7 @@ impl HybridConverter {
 
     /// Surgical page: fast text layer + formula crops → TexTeller → splice.
     ///
-    /// The stages (rung 3) are [`Stage::SurgicalTextLayer`],
+    /// The stages are [`Stage::SurgicalTextLayer`],
     /// [`Stage::SurgicalFormulaBoxes`], [`Stage::SurgicalCrops`],
     /// [`Stage::SurgicalRecognize`] and [`Stage::SurgicalSplice`], each
     /// measured into [`ConversionReport::stage_timings`]. State travels in a
@@ -4688,7 +4688,7 @@ impl HybridConverter {
 
     /// Full-structure page: layout + OCR + per-region rendering.
     ///
-    /// A sequence of stages (0.11, rung 3), each measured into
+    /// A sequence of stages (0.11.0), each measured into
     /// [`ConversionReport::stage_timings`]: [`Stage::Prepare`],
     /// [`Stage::StructuredMath`], [`Stage::Gate`], [`Stage::Layout`],
     /// [`Stage::TablePrepass`], [`Stage::RegionDispatch`], and
@@ -5132,7 +5132,7 @@ impl HybridConverter {
 }
 
 // ======================================================================
-// Full-structure page state (rung 3)
+// Full-structure page state
 // ======================================================================
 
 /// What one page carries between the full-structure stages.
@@ -5157,7 +5157,7 @@ struct PageWork {
     potatr: PotatrPrepass,
     median_char_h: f32,
     blocks: Vec<String>,
-    /// Typed nodes corresponding one-to-one with `blocks` (rung 5).
+    /// Typed nodes corresponding one-to-one with `blocks`.
     pending_nodes: Vec<NodeDraft>,
     /// Areas already OCR'd by an earlier region's scanned-page fallback.
     ocr_claimed: Vec<Rect>,

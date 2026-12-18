@@ -1,4 +1,4 @@
-//! Markdown projection of the document IR (0.11, rung 5).
+//! Markdown projection of the document IR (0.11.0).
 //!
 //! [`render_markdown`] turns a [`ConvertedIr`] back into the exact Markdown
 //! the conversion returned, including the document-level steps that used to

@@ -58,7 +58,7 @@ const OLE2_MAGIC: &[u8] = &[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
 
 /// How a source is parsed.
 ///
-/// `#[non_exhaustive]`: a later rung can name a format (HTML, EPUB) without a
+/// `#[non_exhaustive]`: a later release can name a format (HTML, EPUB) without a
 /// breaking release. Match with a `_` arm.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]
