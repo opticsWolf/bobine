@@ -40,6 +40,8 @@ jobs:
           fi
           echo 'torch-free'
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - uses: actions/setup-python@v6
         with:
           python-version: "3.13"
@@ -68,6 +70,8 @@ jobs:
           --test test_office --test test_excel
           --test test_golden --test test_rapid_table
           --test test_converter --test test_cli
+      - name: Clippy (locked, with CLI feature)
+        run: cargo clippy --locked --all-targets --features cli -- -D warnings
 
   # Wheel smoke builds — same three platforms as release.yml.
   # (CI proves the build; release.yml publishes it.)
