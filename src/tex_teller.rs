@@ -4,6 +4,7 @@
 // Models from the first-party unified serving repo
 // `opticsWolf/texteller3-onnx` on HuggingFace, downloaded via hf-hub.
 
+use std::borrow::Cow;
 use std::path::Path;
 
 use image::DynamicImage;
@@ -43,28 +44,71 @@ fn argmax_next_token(last: ndarray::ArrayView1<'_, f32>, fallback: i64) -> i64 {
         .unwrap_or(fallback)
 }
 
-/// Harvest one KV scope (`"decoder"` self-attention or `"encoder"`
-/// cross-attention) from `present.{i}.{scope}.{key|value}` into
-/// `past_key_values.*` entries for the next decode step.
-fn harvest_kv(
-    outputs: &ort::session::SessionOutputs<'_>,
-    scope: &str,
-    cache: &mut Vec<(String, ort::value::Value<ort::value::TensorValueType<f32>>)>,
-) -> Result<()> {
-    use ort::value::Tensor;
-    for i in 0..LAYERS {
-        for kv in ["key", "value"] {
-            let name = format!("present.{i}.{scope}.{kv}");
-            let arr = outputs[name.as_str()]
-                .try_extract_array::<f32>()
-                .map_err(|e| BobineError::Ort(format!("{name}: {e}")))?
-                .to_owned();
-            let val =
-                Tensor::from_array(arr).map_err(|e| BobineError::Ort(format!("{name}: {e}")))?;
-            cache.push((format!("past_key_values.{i}.{scope}.{kv}"), val));
+/// Runaway-repetition guard: stop a decode whose suffix is a short token
+/// cycle repeated several times, or whose last 64 tokens contain a token
+/// repeated 16+ times / a 4-token n-gram repeated 6+ times (near-periodic
+/// loops where spacing tokens vary). Pure helper so the decode policy is
+/// unit-testable without a model.
+fn has_repetition_loop<T: PartialEq>(tokens: &[T]) -> bool {
+    const MAX_PERIOD: usize = 32;
+    let n = tokens.len();
+    if n < 8 {
+        return false;
+    }
+    for period in 1..=MAX_PERIOD.min(n / 4) {
+        let cycles = if period == 1 { 8 } else { 4 };
+        if n < period * cycles {
+            continue;
+        }
+        let start = n - period * cycles;
+        let cycle = &tokens[start..start + period];
+        if (1..cycles).all(|k| {
+            let a = start + k * period;
+            &tokens[a..a + period] == cycle
+        }) {
+            return true;
         }
     }
-    Ok(())
+    let window = &tokens[n.saturating_sub(64)..];
+    if window.len() >= 16 {
+        for i in 0..window.len() {
+            let count = window[i..].iter().filter(|t| *t == &window[i]).count();
+            if count >= 16 {
+                return true;
+            }
+        }
+    }
+    if window.len() >= 24 {
+        for i in 0..=window.len() - 4 {
+            let pat = &window[i..i + 4];
+            let mut count = 1;
+            for j in i + 1..=window.len() - 4 {
+                if &window[j..j + 4] == pat {
+                    count += 1;
+                    if count >= 6 {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Take one `present.*` output as an owned `DynValue` handle (zero-copy Arc
+/// clone, not a host tensor extraction) for the next decode step.
+fn take_present(
+    outputs: &mut ort::session::SessionOutputs<'_>,
+    present_names: &[String],
+) -> Result<Vec<ort::value::DynValue>> {
+    let mut values = Vec::with_capacity(present_names.len());
+    for name in present_names {
+        let value = outputs
+            .remove(name.as_str())
+            .ok_or_else(|| BobineError::Ort(format!("{name}: missing decoder output")))?;
+        values.push(value);
+    }
+    Ok(values)
 }
 
 /// Full TexTeller pipeline: encoder + decoder + tokenizer.
@@ -345,11 +389,27 @@ impl TexTeller {
         })
     }
 
-    /// Convert a single formula crop image → LaTeX string.
+    /// Convert a single formula crop image file → LaTeX string.
     pub fn recognize(&mut self, image_path: &Path) -> Result<String> {
         let img =
             image::open(image_path).map_err(|e| BobineError::Ort(format!("image open: {e}")))?;
-        let array = Self::preprocess(img)?;
+        self.recognize_image(&img)
+    }
+
+    /// Convert an in-memory formula crop → LaTeX string (no PNG round-trip).
+    pub fn recognize_image(&mut self, image: &DynamicImage) -> Result<String> {
+        self.recognize_image_checked(image)?.ok_or_else(|| {
+            BobineError::Ort("TexTeller decode aborted: repetition loop detected".into())
+        })
+    }
+
+    /// Like [`Self::recognize_image`], but `Ok(None)` when the decoder hit a
+    /// repetition loop and was aborted early instead of burning its budget.
+    pub(crate) fn recognize_image_checked(
+        &mut self,
+        image: &DynamicImage,
+    ) -> Result<Option<String>> {
+        let array = Self::preprocess(image)?;
 
         // Encode (scoped to release &mut self.encoder before decoder)
         let encoder_hidden = {
@@ -365,19 +425,21 @@ impl TexTeller {
             enc.to_owned()
         };
 
-        let token_ids = self.autoregressive_decode(&encoder_hidden)?;
+        let Some(token_ids) = self.autoregressive_decode(&encoder_hidden)? else {
+            return Ok(None);
+        };
         let latex = self
             .tokenizer
             .decode(&token_ids, true)
             .map_err(|e| BobineError::Tokenizer(format!("tokenizer decode: {e}")))?;
-        Ok(latex)
+        Ok(Some(latex))
     }
 
     // ------------------------------------------------------------------
     // Preprocessing
     // ------------------------------------------------------------------
 
-    fn preprocess(img: DynamicImage) -> Result<Array4<f32>> {
+    fn preprocess(img: &DynamicImage) -> Result<Array4<f32>> {
         let rgb = img.to_rgb8();
         let trimmed = Self::trim_white_border_rgb(&rgb);
         let gray = image::imageops::grayscale(&trimmed);
@@ -443,7 +505,10 @@ impl TexTeller {
     // Autoregressive decode
     // ------------------------------------------------------------------
 
-    fn autoregressive_decode(&mut self, encoder_hidden: &ndarray::ArrayD<f32>) -> Result<Vec<u32>> {
+    fn autoregressive_decode(
+        &mut self,
+        encoder_hidden: &ndarray::ArrayD<f32>,
+    ) -> Result<Option<Vec<u32>>> {
         if self.kv_cache {
             self.autoregressive_decode_kv(encoder_hidden)
         } else {
@@ -456,35 +521,31 @@ impl TexTeller {
     fn autoregressive_decode_full(
         &mut self,
         encoder_hidden: &ndarray::ArrayD<f32>,
-    ) -> Result<Vec<u32>> {
-        use ort::value::Tensor;
+    ) -> Result<Option<Vec<u32>>> {
+        use ort::value::{Tensor, TensorRef};
 
         let enc_value = Tensor::from_array(encoder_hidden.clone())
             .map_err(|e| BobineError::Ort(format!("build encoder states: {e}")))?;
         let mut token_ids: Vec<i64> = vec![self.bos_token_id as i64];
+        let mut finished = false;
 
         for _step in 0..self.max_tokens {
-            let ids_value = Tensor::from_array(
-                ndarray::Array2::<i64>::from_shape_vec((1, token_ids.len()), token_ids.clone())
-                    .map_err(|e| BobineError::Ort(format!("build input_ids: {e}")))?,
-            )
-            .map_err(|e| BobineError::Ort(format!("build input_ids: {e}")))?;
-
-            let outputs = self
+            let ids_ref =
+                TensorRef::from_array_view(([1i64, token_ids.len() as i64], token_ids.as_slice()))
+                    .map_err(|e| BobineError::Ort(format!("build input_ids: {e}")))?;
+            let inputs: Vec<(Cow<'_, str>, ort::session::SessionInputValue<'_>)> = vec![
+                (Cow::Borrowed("input_ids"), ids_ref.into()),
+                (Cow::Borrowed("encoder_hidden_states"), (&enc_value).into()),
+            ];
+            let mut outputs = self
                 .decoder
-                .run(vec![
-                    (
-                        "input_ids".to_string(),
-                        ort::session::SessionInputValue::from(ids_value),
-                    ),
-                    (
-                        "encoder_hidden_states".to_string(),
-                        ort::session::SessionInputValue::from(&enc_value),
-                    ),
-                ])
+                .run(inputs)
                 .map_err(|e| BobineError::Ort(e.to_string()))?;
 
-            let logits = outputs["logits"]
+            let logits_val = outputs
+                .remove("logits")
+                .ok_or_else(|| BobineError::Ort("decoder output: missing logits".into()))?;
+            let logits = logits_val
                 .try_extract_array::<f32>()
                 .map_err(|e| BobineError::Ort(format!("decoder output: {e}")))?;
             let seq_len = logits.shape()[1];
@@ -495,20 +556,28 @@ impl TexTeller {
 
             token_ids.push(next_token);
             if next_token == self.eos_token_id as i64 {
+                finished = true;
                 break;
             }
+            if has_repetition_loop(&token_ids) {
+                return Ok(None);
+            }
         }
-        Ok(token_ids.into_iter().map(|t| t as u32).collect())
+        if !finished {
+            return Ok(None);
+        }
+        Ok(Some(token_ids.into_iter().map(|t| t as u32).collect()))
     }
 
-    /// KV-cache decode (fp32 merged graph). See the module comment on
-    /// `autoregressive_decode`'s prefill/true-step split and the pinned
-    /// encoder caches.
+    /// KV-cache decode (fp32 merged graph). Prefill runs with the false
+    /// branch and captures the cross-attention caches; cached steps chain
+    /// the decoder's `present.*` `DynValue` handles straight back as the next
+    /// `past_key_values.*` inputs without extracting or copying to host.
     fn autoregressive_decode_kv(
         &mut self,
         encoder_hidden: &ndarray::ArrayD<f32>,
-    ) -> Result<Vec<u32>> {
-        use ort::value::Tensor;
+    ) -> Result<Option<Vec<u32>>> {
+        use ort::value::{DynValue, Tensor, TensorRef};
 
         // KV-cache decode via decoder_model_merged.onnx:
         //
@@ -522,10 +591,30 @@ impl TexTeller {
         // as `past_key_values.*` with `use_cache_branch=true` — O(1) per step
         // instead of re-running the whole prefix.
 
-        let mut token_ids: Vec<i64> = vec![self.bos_token_id as i64];
+        // Static names: 24 decoder + 24 encoder entries, built once per crop
+        // (not formatted per token). Input and output names pair by index.
+        let mut dec_past_names = Vec::with_capacity(LAYERS * 2);
+        let mut dec_present_names = Vec::with_capacity(LAYERS * 2);
+        let mut enc_past_names = Vec::with_capacity(LAYERS * 2);
+        let mut enc_present_names = Vec::with_capacity(LAYERS * 2);
+        let mut all_past_names = Vec::with_capacity(LAYERS * 4);
+        for i in 0..LAYERS {
+            for kv in ["key", "value"] {
+                let dec_past = format!("past_key_values.{i}.decoder.{kv}");
+                let dec_present = format!("present.{i}.decoder.{kv}");
+                let enc_past = format!("past_key_values.{i}.encoder.{kv}");
+                let enc_present = format!("present.{i}.encoder.{kv}");
+                all_past_names.push(dec_past.clone());
+                all_past_names.push(enc_past.clone());
+                dec_past_names.push(dec_past);
+                dec_present_names.push(dec_present);
+                enc_past_names.push(enc_past);
+                enc_present_names.push(enc_present);
+            }
+        }
 
-        // Encoder hidden states never change across steps — build once, borrow
-        // every step (the old code re-copied ~2.4 MB per step).
+        // Encoder hidden states never change across steps: build once and
+        // borrow every step (the old code re-copied ~2.4 MB per step).
         let enc_value = Tensor::from_array(encoder_hidden.clone())
             .map_err(|e| BobineError::Ort(format!("build encoder states: {e}")))?;
         let true_flag = Tensor::from_array(ndarray::arr1(&[true]))
@@ -533,100 +622,109 @@ impl TexTeller {
         let false_flag = Tensor::from_array(ndarray::arr1(&[false]))
             .map_err(|e| BobineError::Ort(format!("build flag: {e}")))?;
 
-        // KV state, keyed exactly like the graph's 48 past/present IOs.
-        //
+        // The one-token input buffer is reused every step (prefill feeds
+        // BOS, cached steps feed the newest token).
+        let mut ids_buf = ndarray::arr2(&[[self.bos_token_id as i64]]);
+        let mut token_ids: Vec<u32> = vec![self.bos_token_id];
+
         // CAUTION (verified against the real model): the true branch emits a
         // *broken* encoder cache (zero-batch tensors) — cross-attention K/V
-        // are therefore harvested from the false-branch prefill ONCE and
+        // are therefore captured from the false-branch prefill ONCE and
         // pinned for the whole decode; only the decoder self-attention caches
         // roll forward step by step.
-        let mut dec_cache: Vec<(String, ort::value::Value<ort::value::TensorValueType<f32>>)> =
-            Vec::with_capacity(LAYERS * 2);
-        let mut enc_cache: Vec<(String, ort::value::Value<ort::value::TensorValueType<f32>>)> =
-            Vec::with_capacity(LAYERS * 2);
+        let mut dec_cache: Vec<DynValue> = Vec::with_capacity(LAYERS * 2);
+        let mut enc_cache: Vec<DynValue> = Vec::with_capacity(LAYERS * 2);
+        let mut finished = false;
 
-        for _step in 0..self.max_tokens {
-            // Feed only the new tokens on cached steps; everything on prefill.
-            let prefill = dec_cache.is_empty();
-            let (feed_ids, use_cache) = if prefill {
-                (token_ids.as_slice(), &false_flag)
-            } else {
-                (&token_ids[token_ids.len() - 1..], &true_flag)
-            };
-            let ids_value = Tensor::from_array(
-                ndarray::Array2::<i64>::from_shape_vec((1, feed_ids.len()), feed_ids.to_vec())
-                    .map_err(|e| BobineError::Ort(format!("build input_ids: {e}")))?,
-            )
-            .map_err(|e| BobineError::Ort(format!("build input_ids: {e}")))?;
-
-            let mut inputs: Vec<(String, ort::session::SessionInputValue)> =
+        for step in 0..self.max_tokens {
+            let prefill = step == 0;
+            let mut inputs: Vec<(Cow<'_, str>, ort::session::SessionInputValue<'_>)> =
                 Vec::with_capacity(3 + LAYERS * 4);
-            inputs.push(("input_ids".into(), ids_value.into()));
-            inputs.push(("encoder_hidden_states".into(), (&enc_value).into()));
-            inputs.push(("use_cache_branch".into(), use_cache.into()));
+            {
+                let ids_ref = TensorRef::from_array_view(ids_buf.view())
+                    .map_err(|e| BobineError::Ort(format!("build input_ids: {e}")))?;
+                inputs.push((Cow::Borrowed("input_ids"), ids_ref.into()));
+                inputs.push((Cow::Borrowed("encoder_hidden_states"), (&enc_value).into()));
+                inputs.push((
+                    Cow::Borrowed("use_cache_branch"),
+                    if prefill {
+                        (&false_flag).into()
+                    } else {
+                        (&true_flag).into()
+                    },
+                ));
+            }
 
             if prefill {
                 // Every merged export declares all 48 past_key_values.* as
-                // inputs. The fp32 graph's false branch ignores them, but
-                // the fp16 export hoists the entry Casts OUTSIDE the If —
-                // ORT then demands the inputs even on prefill. Feed empty
-                // `[1, heads, 0, head_dim]` caches: valid for every
-                // variant, and the false branch still computes from scratch.
-                for i in 0..LAYERS {
-                    for scope in ["decoder", "encoder"] {
-                        for kv in ["key", "value"] {
-                            let empty = Tensor::from_array(ndarray::Array4::<f32>::zeros((
-                                1,
-                                DECODER_HEADS,
-                                0,
-                                HEAD_DIM,
-                            )))
-                            .map_err(|e| {
-                                BobineError::Ort(format!("build empty past cache: {e}"))
-                            })?;
-                            inputs
-                                .push((format!("past_key_values.{i}.{scope}.{kv}"), empty.into()));
-                        }
-                    }
+                // inputs; feed empty `[1, heads, 0, head_dim]` caches.
+                for name in &all_past_names {
+                    let empty = Tensor::from_array(ndarray::Array4::<f32>::zeros((
+                        1,
+                        DECODER_HEADS,
+                        0,
+                        HEAD_DIM,
+                    )))
+                    .map_err(|e| BobineError::Ort(format!("build empty past cache: {e}")))?;
+                    inputs.push((Cow::Borrowed(name.as_str()), empty.into()));
                 }
             } else {
-                for (name, val) in enc_cache.iter().chain(dec_cache.iter()) {
-                    inputs.push((name.clone(), val.into()));
+                // Encoder caches are pinned read-only views; decoder caches
+                // are moved ownership-free into the session run as `DynValue`s.
+                for (name, value) in enc_past_names.iter().zip(enc_cache.iter()) {
+                    inputs.push((Cow::Borrowed(name.as_str()), value.into()));
+                }
+                let old_dec = std::mem::take(&mut dec_cache);
+                for (name, value) in dec_past_names.iter().zip(old_dec) {
+                    inputs.push((Cow::Borrowed(name.as_str()), value.into()));
                 }
             }
 
-            let outputs = self
+            let mut outputs = self
                 .decoder
                 .run(inputs)
                 .map_err(|e| BobineError::Ort(e.to_string()))?;
 
-            // Argmax over the last position.
-            let logits = outputs["logits"]
-                .try_extract_array::<f32>()
-                .map_err(|e| BobineError::Ort(format!("decoder output: {e}")))?;
-            let seq_len = logits.shape()[1];
-            let next_token = argmax_next_token(
-                logits.slice(ndarray::s![0, seq_len - 1, ..]),
-                self.eos_token_id as i64,
-            );
+            let logits_val = outputs
+                .remove("logits")
+                .ok_or_else(|| BobineError::Ort("decoder output: missing logits".into()))?;
+            let next_token = {
+                let logits = logits_val
+                    .try_extract_array::<f32>()
+                    .map_err(|e| BobineError::Ort(format!("decoder output: {e}")))?;
+                let seq_len = logits.shape()[1];
+                argmax_next_token(
+                    logits.slice(ndarray::s![0, seq_len - 1, ..]),
+                    self.eos_token_id as i64,
+                )
+            };
 
-            token_ids.push(next_token);
-
-            // Harvest present.* decoder caches for the next step. The
-            // encoder caches are NOT refreshed (see note above); they were
-            // captured once from the prefill below.
-            dec_cache.clear();
-            harvest_kv(&outputs, "decoder", &mut dec_cache)?;
-            if enc_cache.is_empty() && prefill {
-                // Prefill: capture the cross-attention K/V permanently.
-                harvest_kv(&outputs, "encoder", &mut enc_cache)?;
-            }
-
+            token_ids.push(next_token as u32);
             if next_token == self.eos_token_id as i64 {
+                finished = true;
                 break;
             }
+            if has_repetition_loop(&token_ids) {
+                return Ok(None);
+            }
+            if step + 1 >= self.max_tokens {
+                break;
+            }
+
+            // Chain present.* handles into the next step. The encoder caches
+            // are captured once from prefill (see note above).
+            dec_cache = take_present(&mut outputs, &dec_present_names)?;
+            if prefill {
+                enc_cache = take_present(&mut outputs, &enc_present_names)?;
+            }
+            ids_buf[[0, 0]] = next_token;
         }
-        Ok(token_ids.into_iter().map(|t| t as u32).collect())
+        if !finished {
+            // Budget exhausted without EOS: treat as a failed/runaway decode
+            // rather than splicing a truncated prefix.
+            return Ok(None);
+        }
+        Ok(Some(token_ids))
     }
 }
 
@@ -654,17 +752,40 @@ mod tests {
     #[test]
     fn preprocess_output_shape() {
         let img = test_image();
-        let tensor = TexTeller::preprocess(img).unwrap();
+        let tensor = TexTeller::preprocess(&img).unwrap();
         assert_eq!(tensor.shape(), &[1, 1, 448, 448]);
     }
 
     #[test]
     fn preprocess_values_in_range() {
         let img = test_image();
-        let tensor = TexTeller::preprocess(img).unwrap();
+        let tensor = TexTeller::preprocess(&img).unwrap();
         for v in tensor.iter() {
             assert!(*v > -10.0 && *v < 10.0, "normalized value {v} out of range");
         }
+    }
+
+    #[test]
+    fn repetition_loop_detects_periodic_and_near_periodic_suffixes() {
+        // Four repeats of a 3-token cycle is a runaway decode.
+        let looped: Vec<u32> = [1, 2, 3, 1, 2, 3, 1, 2, 3, 1, 2, 3].to_vec();
+        assert!(has_repetition_loop(&looped));
+        // Single-token loops need eight repeats (matrices can repeat `\\` a
+        // few times legitimately).
+        assert!(!has_repetition_loop(&[7; 7]));
+        assert!(has_repetition_loop(&[7; 8]));
+        // Near-periodic loop where one token varies each cycle (the Surgical
+        // `\mbox{s}\mbox{\not\!\!\!/}` golden runaway).
+        let variants = [8u32, 5049, 7067];
+        let mut near = Vec::new();
+        for k in 0..10 {
+            near.extend_from_slice(&[667, 2587, 880, 9660, variants[k % 3]]);
+        }
+        assert!(has_repetition_loop(&near));
+        // Normal formula token runs are not loops.
+        let normal = [0, 12, 4, 91, 12, 4, 7, 33, 44, 55, 66, 77, 88, 99];
+        assert!(!has_repetition_loop(&normal));
+        assert!(!has_repetition_loop(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]));
     }
 
     #[test]

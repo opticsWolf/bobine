@@ -470,13 +470,25 @@ impl OnnxEngine {
         image_path: &Path,
         max_tokens: usize,
     ) -> Result<Option<String>> {
+        let img = image::open(image_path)
+            .map_err(|e| crate::error::BobineError::Ort(format!("image open: {e}")))?;
+        self.recognize_formula_image_capped(&img, max_tokens)
+    }
+
+    /// Like [`recognize_formula_capped`] but takes an in-memory crop instead
+    /// of a PNG path, avoiding a save/reopen round-trip per formula.
+    pub fn recognize_formula_image_capped(
+        &mut self,
+        image: &image::DynamicImage,
+        max_tokens: usize,
+    ) -> Result<Option<String>> {
         self.ensure_tex_teller()?;
         let tt = self.tex_teller.as_mut().unwrap();
         let prev = std::mem::replace(&mut tt.max_tokens, max_tokens.clamp(16, 1024));
-        let r = tt.recognize(image_path);
+        let r = tt.recognize_image_checked(image);
         // Restore even on error so a failed crop cannot clamp later pages.
         self.tex_teller.as_mut().unwrap().max_tokens = prev;
-        Ok(Some(r?))
+        r
     }
 
     // ------------------------------------------------------------------

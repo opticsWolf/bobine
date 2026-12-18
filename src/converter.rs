@@ -2,7 +2,7 @@
 //
 // Matches Python `bobine/converter.py` line-for-line where possible.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use base64::Engine as _;
 use image::DynamicImage;
@@ -299,6 +299,16 @@ struct RegionCtx<'a> {
     line_height: f32,
 }
 
+/// Layout region rectangle (render pixels) → PDF points.
+fn layout_region_rect_pts(region: &LayoutRegion, scale: f32) -> Rect {
+    Rect::new(
+        region.x0 / scale,
+        region.y0 / scale,
+        (region.x1 - region.x0) / scale,
+        (region.y1 - region.y0) / scale,
+    )
+}
+
 /// Caption/footnote pre-route (extracted from the dispatch loop).
 /// Caption labels describe OTHER regions, so they always render as plain
 /// text. Returns `Some(text)` when the region owns non-empty text (caller
@@ -444,12 +454,9 @@ fn text_block(
         return Some(t);
     }
     // OCR fallback for scanned pages (no text layer → no glyph ownership).
-    let base = Rect::new(
-        region.x0,
-        region.y0,
-        region.x1 - region.x0,
-        region.y1 - region.y0,
-    );
+    // Layout coords are render pixels; convert them to PDF points before
+    // `crop_image` scales them back to pixels.
+    let base = layout_region_rect_pts(region, ctx.scale);
     let base_area = (base.width * base.height).max(1e-6);
     let already = ocr_claimed.iter().any(|r| {
         let iw = (r.x + r.width).min(base.x + base.width) - r.x.max(base.x);
@@ -982,7 +989,7 @@ fn math_blocks(
     if !plausible {
         return Ok(implausible_region_blocks(ctx, ri, w_px, h_px, page_px));
     }
-    if let Some(blocks) = whole_region_blocks(ctx, engine, ri, bbox, block_no, ocr_spans)? {
+    if let Some(blocks) = whole_region_blocks(ctx, engine, ri, bbox, ocr_spans)? {
         return Ok(blocks);
     }
     Ok(Vec::new())
@@ -1146,9 +1153,10 @@ fn display_math_member(rb: &Rect, line_height: f32, inline_max_width: f32) -> bo
     display && rb.height <= 3.0 * line_height
 }
 
-/// Crop, save, decode and sanitize one clustered formula strip. `None` when
-/// the crop is unusable, the decode is empty, sanitizing drops it, or the
-/// LaTeX is implausible (prose hallucinated from a garbage crop).
+/// Crop, decode and sanitize one clustered formula strip. `None` when the
+/// crop is unusable, the decode is empty, sanitizing drops it, the decoder
+/// aborted on a repetition loop, or the LaTeX is implausible (prose
+/// hallucinated from a garbage crop).
 fn recognize_cluster_latex(
     ctx: &RegionCtx<'_>,
     engine: &mut OnnxEngine,
@@ -1156,17 +1164,16 @@ fn recognize_cluster_latex(
     strip_no: usize,
 ) -> Result<Option<String>> {
     let t_rec = std::time::Instant::now();
-    let Some((p, budget)) = save_cluster_crop(ctx, cluster, strip_no) else {
+    let Some((crop, budget)) = crop_cluster(ctx, cluster, strip_no) else {
         return Ok(None);
     };
-    let Some(latex) = engine.recognize_formula_capped(&p, budget)? else {
+    let Some(latex) = engine.recognize_formula_image_capped(&crop, budget)? else {
         return Ok(None);
     };
     let Some(latex) = sanitize_ocr_latex(ctx.config, &latex) else {
         return Ok(None);
     };
     if std::env::var("BOB_DEBUG_HYBRID").is_ok() {
-        eprintln!("HYBRID-png {}", p.display());
         eprintln!(
             "HYBRID-ocr p{} {} chars in {:?}",
             ctx.page_index + 1,
@@ -1183,19 +1190,20 @@ fn recognize_cluster_latex(
     Ok(None)
 }
 
-/// Glyph-tight cluster crop - no padding, which would only bleed neighbouring
-/// text lines into the crop - saved under the page work dir, with the decode
-/// budget its area allows.
-fn save_cluster_crop(
+/// Glyph-tight cluster crop (no padding, which would only bleed neighbouring
+/// text lines into the crop) and the decode budget its area allows. Kept in
+/// memory so TexTeller does not reopen a just-written PNG.
+fn crop_cluster(
     ctx: &RegionCtx<'_>,
     cluster: &MathCluster,
     strip_no: usize,
-) -> Option<(PathBuf, usize)> {
+) -> Option<(DynamicImage, usize)> {
     let crop_res = crop_image(ctx.img, cluster.bounds, ctx.dpi, 0.0);
     if std::env::var("BOB_DEBUG_HYBRID").is_ok() {
         eprintln!(
-            "HYBRID-crop p{} w={:.0} h={:.0} (lh={:.1}) members={}",
+            "HYBRID-crop p{} strip={} w={:.0} h={:.0} (lh={:.1}) members={}",
             ctx.page_index + 1,
+            strip_no,
             cluster.bounds.width,
             cluster.bounds.height,
             ctx.line_height,
@@ -1206,20 +1214,17 @@ fn save_cluster_crop(
     if crop.width() < 4 || crop.height() < 4 {
         return None;
     }
-    let p = ctx
-        .work_dir
-        .join(format!("_reg_hf_{}_{}.png", ctx.page_index, strip_no));
-    if crop.save(&p).is_err() {
-        return None;
-    }
-    Some((p, crop_decode_budget(cluster.bounds)))
+    Some((crop, crop_decode_budget(cluster.bounds)))
 }
 
 /// Token budget proportional to crop area: a mis-cropped sliver cannot
 /// contain a large equation, and the cap turns runaway decodes (measured:
-/// 2600 chars / 28 s from a 153x30pt fragment) into fast failures.
+/// 2600 chars / 28 s from a 153x30pt fragment) into fast failures. The
+/// 48-192 range keeps legitimate display formulas intact while cutting the
+/// CPU cost of garbage Surgical clusters; decodes that exhaust their budget
+/// without EOS are rejected in the decoder rather than spliced truncated.
 fn crop_decode_budget(bounds: Rect) -> usize {
-    ((bounds.width * bounds.height) / 40.0).clamp(64.0, 512.0) as usize
+    ((bounds.width * bounds.height) / 80.0).clamp(48.0, 192.0) as usize
 }
 
 /// Implausibly large formula box: a full autoregressive decode of body text
@@ -1255,7 +1260,6 @@ fn whole_region_blocks(
     engine: &mut OnnxEngine,
     ri: usize,
     bbox: Rect,
-    block_no: usize,
     ocr_spans: &mut usize,
 ) -> Result<Option<Vec<String>>> {
     // Born-digital shortcut: if the text layer has content here but the
@@ -1267,10 +1271,10 @@ fn whole_region_blocks(
     if !text.trim().is_empty() {
         return Ok(Some(vec![text]));
     }
-    let Some((p, budget)) = save_region_crop(ctx, bbox, block_no) else {
+    let Some((crop, budget)) = crop_region(ctx, bbox) else {
         return Ok(None);
     };
-    let Some(latex) = engine.recognize_formula_capped(&p, budget)? else {
+    let Some(latex) = engine.recognize_formula_image_capped(&crop, budget)? else {
         return Ok(None);
     };
     let Some(latex) = sanitize_ocr_latex(ctx.config, &latex) else {
@@ -1280,18 +1284,14 @@ fn whole_region_blocks(
     Ok(Some(vec![format!("$$\n{}\n$$", latex)]))
 }
 
-/// Padded whole-region crop, saved under the page work dir, with the decode
-/// budget its area allows.
-fn save_region_crop(ctx: &RegionCtx<'_>, bbox: Rect, block_no: usize) -> Option<(PathBuf, usize)> {
+/// Padded whole-region crop kept in memory, with the decode budget its area
+/// allows.
+fn crop_region(ctx: &RegionCtx<'_>, bbox: Rect) -> Option<(DynamicImage, usize)> {
     let crop = crop_image(ctx.img, bbox, ctx.dpi, ctx.config.text.formula_pad_pts)?;
     if crop.width() < 4 || crop.height() < 4 {
         return None;
     }
-    let p = ctx.work_dir.join(format!("_reg_f_{}.png", block_no));
-    if crop.save(&p).is_err() {
-        return None;
-    }
-    Some((p, crop_decode_budget(bbox)))
+    Some((crop, crop_decode_budget(bbox)))
 }
 
 /// Convert a `pdf_oxide` rect to the IR's `[x0, y0, x1, y1]` PDF points.
@@ -3011,7 +3011,7 @@ impl HybridConverter {
         &mut self,
         pdf: &mut dyn PdfSource,
         index: usize,
-        work_dir: &Path,
+        _work_dir: &Path,
         structured: &[MathSpan],
         hooks: &ProgressHooks<'_>,
     ) -> Result<String> {
@@ -3033,7 +3033,7 @@ impl HybridConverter {
             return Ok(work.fast_md);
         }
         if !self.timed(Stage::SurgicalCrops, |s| {
-            s.surgical_crops(&mut *pdf, index, work_dir, &mut work)
+            s.surgical_crops(&mut *pdf, index, &mut work)
         })? {
             return Ok(work.fast_md);
         }
@@ -3096,8 +3096,8 @@ impl HybridConverter {
         self.suppress_structured_ocr_boxes(&mut work.boxes, structured);
     }
 
-    /// [`Stage::SurgicalCrops`]: render the page, cluster the boxes and write
-    /// one crop per cluster.
+    /// [`Stage::SurgicalCrops`]: render the page, cluster the boxes and crop
+    /// one in-memory image per cluster.
     ///
     /// `Ok(false)` is the "nothing croppable" exit: the caller keeps the fast
     /// text and no model ran.
@@ -3105,7 +3105,6 @@ impl HybridConverter {
         &mut self,
         pdf: &mut dyn PdfSource,
         index: usize,
-        work_dir: &Path,
         work: &mut SurgicalWork,
     ) -> Result<bool> {
         let dpi = work.dpi;
@@ -3123,24 +3122,23 @@ impl HybridConverter {
         flip_chars_topdown(&mut chars, page_h);
         work.clusters = cluster_math_boxes(&work.boxes, &chars, work.line_height);
 
-        // Crop + OCR each cluster
+        // Glyph-tight crop (no padding): text-layer math boxes already hug
+        // the formula; the old 4 pt pad bled surrounding prose into the
+        // crop and fed garbage to TexTeller.
         for (j, cluster) in work.clusters.iter().enumerate() {
-            if let Some(crop) =
-                crop_image(&img, cluster.bounds, dpi, self.config.text.formula_pad_pts)
+            if let Some(crop) = crop_image(&img, cluster.bounds, dpi, 0.0)
                 && crop.width() >= 4
                 && crop.height() >= 4
             {
-                let p = work_dir.join(format!("_formula_p{}_{}.png", index, j));
-                if crop.save(&p).is_ok() {
-                    work.crops.push((j, p));
-                }
+                work.crops.push((j, crop));
             }
         }
         Ok(!work.crops.is_empty())
     }
 
-    /// [`Stage::SurgicalRecognize`]: one TexTeller decode per crop, and the
-    /// needle/replacement pairs that carry the result into the text layer.
+    /// [`Stage::SurgicalRecognize`]: one budgeted TexTeller decode per crop,
+    /// and the needle/replacement pairs that carry the result into the text
+    /// layer. Implausible decodes are dropped instead of spliced.
     fn surgical_recognize(
         &mut self,
         pdf: &mut dyn PdfSource,
@@ -3157,14 +3155,18 @@ impl HybridConverter {
 
         let mut replacements: Vec<(String, String)> = Vec::new();
         self.begin_models_phase(hooks);
-        for (j, crop_path) in &work.crops {
-            let latex = self.engine.recognize_formula(crop_path);
+        for (j, crop) in &work.crops {
+            let cluster = &work.clusters[*j];
+            let budget = crop_decode_budget(cluster.bounds);
+            let latex = self.engine.recognize_formula_image_capped(crop, budget);
             self.finish_models_phase(hooks, latex.is_ok());
             if let Some(latex) = latex? {
                 let Some(latex) = sanitize_ocr_latex(&self.config, &latex) else {
                     continue;
                 };
-                let cluster = &work.clusters[*j];
+                if !plausible_display_latex(&latex) {
+                    continue;
+                }
                 let display = cluster.bounds.height > 1.6 * work.line_height
                     || cluster.bounds.width > self.config.text.formula_inline_max_width_pts as f32;
                 let wrapped = if display {
@@ -4983,12 +4985,7 @@ impl HybridConverter {
                 );
             }
             // Convert layout coords (render pixels) → PDF points
-            let bbox = Rect::new(
-                region.x0 / page.scale,
-                region.y0 / page.scale,
-                (region.x1 - region.x0) / page.scale,
-                (region.y1 - region.y0) / page.scale,
-            );
+            let bbox = layout_region_rect_pts(region, page.scale);
             // POTATR-suppressed regions: emit anchored table markdown
             // instead (option A — POTATR wins its claim set), else skip.
             if potatr.suppressed[ri] {
@@ -5183,7 +5180,8 @@ struct SurgicalWork {
     dpi: u32,
     line_height: f32,
     clusters: Vec<MathCluster>,
-    crops: Vec<(usize, PathBuf)>,
+    /// `(cluster index, in-memory crop)` — no PNG round-trip before decode.
+    crops: Vec<(usize, DynamicImage)>,
 }
 
 // ======================================================================
@@ -5223,6 +5221,7 @@ mod tests {
     use super::*;
     use crate::config::RoutingOpts;
     use crate::pdf_source::fake::{FakePage, FakePdf};
+    use std::path::PathBuf;
 
     fn temp_dir(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("bobine_conv_{}", name));
@@ -6854,11 +6853,32 @@ Second paragraph text."
     }
 
     #[test]
+    fn layout_region_rect_converts_render_pixels_to_points() {
+        // Regression for scanned-page OCR clipping: layout coords are render
+        // pixels (300 dpi = 4.1667 px/pt) and must be divided by scale before
+        // `crop_image` multiplies them back.
+        let region = LayoutRegion {
+            x0: 257.1,
+            y0: 424.3,
+            x1: 2342.9,
+            y1: 1757.3,
+            label: "text".into(),
+            confidence: 0.9,
+        };
+        let scale = 300.0 / 72.0;
+        let rect = layout_region_rect_pts(&region, scale);
+        assert!((rect.x - 61.704).abs() < 0.01, "x={}", rect.x);
+        assert!((rect.y - 101.832).abs() < 0.01, "y={}", rect.y);
+        assert!((rect.width - 500.592).abs() < 0.01, "w={}", rect.width);
+        assert!((rect.height - 319.92).abs() < 0.01, "h={}", rect.height);
+    }
+
+    #[test]
     fn crop_decode_budget_scales_with_area_and_clamps() {
-        assert_eq!(crop_decode_budget(Rect::new(0.0, 0.0, 0.0, 0.0)), 64);
-        assert_eq!(crop_decode_budget(Rect::new(0.0, 0.0, 200.0, 100.0)), 500);
-        // 153 x 30 pt fragment: 4590 px^2 / 40 = 114.75 -> 114.
-        assert_eq!(crop_decode_budget(Rect::new(0.0, 0.0, 153.0, 30.0)), 114);
-        assert_eq!(crop_decode_budget(Rect::new(0.0, 0.0, 400.0, 400.0)), 512);
+        assert_eq!(crop_decode_budget(Rect::new(0.0, 0.0, 0.0, 0.0)), 48);
+        assert_eq!(crop_decode_budget(Rect::new(0.0, 0.0, 200.0, 100.0)), 192);
+        // 153 x 30 pt fragment: 4590 px^2 / 80 = 57.375 -> 57.
+        assert_eq!(crop_decode_budget(Rect::new(0.0, 0.0, 153.0, 30.0)), 57);
+        assert_eq!(crop_decode_budget(Rect::new(0.0, 0.0, 400.0, 400.0)), 192);
     }
 }
