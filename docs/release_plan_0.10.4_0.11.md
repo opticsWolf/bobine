@@ -254,6 +254,45 @@ Exit: every fixture produces an IR; JSON round-trips; Markdown identical.
 **0.11.0 ships after rung 6.** Rungs 1–4 alone are a coherent 0.11.0 if the
 IR slips; the IR and exporters then become 0.12.
 
+### 0.11.0 release checklist
+
+- [x] Version `0.11.0` in `Cargo.toml`, `pyproject.toml` and `Cargo.lock`
+      (commit `c2a2167`); no further version bump.
+- [x] `CHANGELOG.md` `## 0.11.0 — 2026-12-18` release summary; internal
+      ladder/rung wording removed; migration section checked against the
+      code and the semver-checks output.
+- [x] `README.md`, `docs/quickref.md`, `docs/architecture.md`,
+      `docs/ir_json.md` and `pages/index.html` state `0.11.0` and match the
+      shipped API (examples checked against the code).
+- [x] `cargo fmt --check`.
+- [x] `cargo clippy -j 4 --all-targets --features cli -- -D warnings` exits 0;
+      `--features extension-module` is clean too.
+- [x] Clippy step added to `.github/workflows/ci.yml` matching the test job's
+      `--features cli`.
+- [x] `cargo semver-checks check-release --baseline-version 0.10.4
+      --release-type minor`: the only failing lint is
+      `struct_marked_non_exhaustive` on the 11 config/hook/result structs,
+      all listed in the CHANGELOG migration section. (Without
+      `--release-type minor` the 0.10.4 → 0.11.0 0.x minor bump is treated as
+      a major update and all checks are skipped.)
+- [x] `cargo test -j 4 --release --features cli`: 325 passed, 0 failed,
+      8 ignored (2 lib, 1 bench, 2 model-golden, 2 POTATR-parity, 1 TexTeller-parity).
+- [x] Model goldens (`cargo test -j 4 --release --test test_golden_models --
+      --ignored --test-threads=1` with `ORT_DYLIB_PATH` and `ikat-corpus`):
+      2 passed (Auto + Surgical), 0 failed, 1256.68 s.
+- [x] Golden files unchanged; no golden regenerated.
+- [x] Python tests in a throwaway `.venv-test`: `pytest python/tests` gives
+      85 passed, 1 skipped; installed package metadata reports `0.11.0`
+      (the package does not expose `__version__`).
+- [x] Packaging sanity: `cargo package --list --allow-dirty` lists 131 files
+      with `tests/fixtures/` and `tests/golden/` excluded; `cargo publish
+      --dry-run --allow-dirty` succeeds; `maturin build --release` builds
+      `bobine-0.11.0-cp313-cp313-win_amd64.whl` (not installed).
+- [ ] Merge `dev_0.11` (or the reviewed release branch) into `main`.
+- [ ] Tag `v0.11.0` and push.
+- [ ] Publish to crates.io and PyPI, and deploy the docs site (trigger
+      `release.yml` / `pages.yml` from the tag on `main`).
+
 ### After 0.11 (from the Docling plan, unchanged)
 
 Outline-based heading levels, extracted reading order, script runs,
