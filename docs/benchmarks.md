@@ -377,3 +377,31 @@ machine. At ~30 minutes per pass the tests are `#[ignore]`d: run them with
 They skip — never fail — when `ORT_DYLIB_PATH` is unset or the model cache
 cannot supply the weights, fail when a page silently falls back from ONNX to
 the fast path, and re-record with `BOBINE_UPDATE_GOLDENS=1`.
+
+## 0.12 model-path measurements (single short runs, CPU)
+
+Same reference machine and fixture config as the 0.10.4 baseline above, ORT
+1.28.1 CPU, `BOBINE_GOLDEN_FIXTURES=2608.05540` targeted golden runs (these
+include `ensure_models()` and conversion). The baseline cells were ~6–17
+minutes each, so 0.12 is recorded as one run per mode rather than a repeated
+matrix:
+
+| Fixture / mode | 0.10.4 baseline total | 0.12 run | Change |
+|---|---:|---:|---|
+| `2608.05540` Surgical | 994.34 s | ~203 s | ~4.9× faster; 61 Surgical blocks → 14 plausible blocks |
+| `2608.05540` Auto | 385.29 s | ~199 s | ~1.9× faster; 243 formula blocks → 237 (six repetition-loop blocks dropped) |
+
+- Surgical is now slightly faster than Auto on the math paper (both are
+  dominated by real TexTeller decodes rather than runaway loops); no decode
+  exceeds the area-scaled budget, and budget-exhausted decodes without EOS are
+  rejected instead of spliced.
+- `examples/bench_texteller --reps 10` on `formula_sample.png` keeps the exact
+  fp32 output with a 0.94 s minimum per run (0.10 baseline: 1.00 s minimum).
+- Page-level OCR runs one detection + width-bucketed recognition pass per
+  rendered page; the bounded OCR LRU cache is keyed by image content hash plus
+  OCR language/model paths. Scanned-page golden output adds the previously
+  clipped line starts and correct title word order (`scanned_page` Auto +
+  Surgical golden pair: 8.60 s total, both matching).
+- Non-CUDA execution providers (TensorRT, ROCm, DirectML, OpenVINO, CoreML)
+  are opt-in and CPU-fallback-tested; they were not measured on this machine
+  and remain non-defaults.

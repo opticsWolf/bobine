@@ -1,5 +1,72 @@
 # Changelog — bobine
 
+## Unreleased — 0.12.0
+
+Performance and correctness release for the Surgical, TexTeller and OCR
+paths (detailed motivation in `docs/improvement_plan_surgical_ocr.md`).
+
+### Fixed
+
+- **Scanned-page OCR no longer clips line starts.** `text_block` treated
+  layout-region render pixels as PDF points before cropping (a 300 dpi page
+  was cropped ~4.17x off-target). It now reuses a page-level OCR pass and
+  assigns lines by geometry; overlapping regions claim each line once, so
+  duplicated equation blocks disappear too. OCR reading-order sorting now
+  groups same-row words by y-center before x-order (fixes title word order
+  on `scanned_page`).
+- **Surgical decodes are bounded and gated.** Formula crops use the
+  area-scaled `crop_decode_budget` (now 48-192 tokens), apply
+  `plausible_display_latex` before splicing, use glyph-tight 0 pt padding,
+  and reject repetition loops early (periodic suffix or repeated n-gram/
+  token window). A decode that exhausts its budget without EOS is rejected
+  instead of spliced as a truncated prefix.
+- **TexTeller formula crops stay in memory.** Surgical/refined/whole-region
+  crops call `recognize_formula_image_capped`; the path-based methods remain
+  as thin wrappers.
+
+### Changed
+
+- **TexTeller KV-cache chaining is zero-copy per token.** `present.*`
+  outputs are moved as `DynValue` handles directly into the next step's
+  `past_key_values.*` inputs, names are precomputed, and the one-token
+  `input_ids` buffer is reused. Greedy output is unchanged.
+- **Page-level OCR pass.** PP-OCR detection/recognition runs once per
+  rendered page on first OCR need; table regions reuse the page lines
+  translated into crop coordinates instead of re-OCR'ing each crop.
+- **Bounded OCR result cache.** `ModelOpts` / Python `ConverterConfig` gain
+  `ocr_cache_max_entries` (default 32) and `ocr_cache_max_bytes` (default
+  8 MiB), an LRU cache keyed by image content hash + OCR language/model
+  paths. Setting `ocr_cache_max_entries=0` disables it. Additive optional
+  config fields; existing config JSON/TOML still parses.
+- **Provider paths.** `TensorRTExecutionProvider`/`tensorrt`/`trt` is
+  accepted alongside embroider's CUDA/ROCm/DirectML/OpenVINO/CoreML names;
+  all non-registerable EPs log and fall back to CPU. Added
+  `bobine::runtime::execution_providers()` (Rust) to probe the loaded
+  runtime. No non-CUDA EP is a default; CUDA per-slot overrides
+  (`encoder_ort_providers` / `decoder_ort_providers`) and the GPU-encoder +
+  CPU-decoder split remain explicit.
+
+### Golden changes (deliberate)
+
+- `tests/golden/models/scanned_page.{auto,surgical}.golden.md`: full line
+  starts, correct title word order, no duplicate equation block.
+- `tests/golden/models/2608.05540.surgical.golden.md`: runaway/garbage
+  Surgical blocks dropped by bounded + gated decodes; 61 blocks (23k chars,
+  max 3.1 KB) -> 14 plausible blocks (3.1k chars, max ~1.1 KB).
+- `tests/golden/models/2608.05540.auto.golden.md`: six repetition-loop
+  formula blocks dropped by the early repetition guard (243 -> 237 display
+  blocks); page-level OCR recovers a previously missed QED box and figure
+  tick labels instead of clipping them at the old region-crop geometry.
+- `tests/test_golden_models.rs` accepts `BOBINE_GOLDEN_FIXTURES=a,b` for
+  targeted golden runs/updates.
+
+### Deferred research
+
+- Dynamic-batch TexTeller encoder/decoder exports (only adopt if EOS and
+  formula parity hold), quantized OCR artifacts, decoder-only export with
+  last-token logits, and the remaining Docling-plan items listed in
+  `docs/release_plan_0.12.md`.
+
 ## 0.11.0 — 2026-12-18
 
 The 0.11.0 feature release: a cleaner configuration surface, coarse phase

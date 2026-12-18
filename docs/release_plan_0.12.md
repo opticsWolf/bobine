@@ -74,6 +74,28 @@ exporters, CLI and baseline.
 - [ ] Plain-text and HTML exporters; token-aware chunking behind a feature.
 - [ ] Remaining complexity cleanup (`extract_embedded_math_sources` and peers).
 
+## Implementation status (in progress on `dev_0.12`)
+
+- P0 complete: bounded/gated Surgical decodes, repetition early stop,
+  budget-without-EOS rejection, tight 0 pt Surgical crops, in-memory
+  TexTeller crop path, direct `DynValue` KV-cache chaining, scanned-page
+  OCR coordinate fix + reading-order row grouping. Goldens updated
+  deliberately (`2608.05540.surgical` 61 blocks -> 14; `2608.05540.auto`
+  243 -> 237 after six repetition-loop blocks, plus OCR-recovered lines;
+  scanned page full text, correct title order, no duplicate equation).
+- P1 complete: page-level OCR pass (single detection + width-bucketed
+  batched recognition per page; geometric line-to-region/table assignment),
+  bounded content-hash OCR LRU cache (`ocr_cache_max_entries` /
+  `ocr_cache_max_bytes`), TensorRT provider mapping + EP probe
+  (`runtime::execution_providers()`), fallback/split tests, docs/stub
+  updates.
+- P1.4 (batched TexTeller export research) and P2 research remain deferred;
+  no dynamic-batch export was available to evaluate. Non-CUDA EPs other
+  than CUDA are documented as opt-in and CPU-fallback-tested, not measured
+  on this machine.
+- Workstream 2 Docling items remain open; they are not part of the
+  Surgical/TexTeller/OCR focus.
+
 ## Verification and benchmarking policy
 
 Keep review/implementation loops short:
