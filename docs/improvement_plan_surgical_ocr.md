@@ -1,7 +1,7 @@
 # Improvement plan: Surgical, TexTeller and OCR performance
 
 Status: proposed after 0.11.0 (2026-12-18); P0 and P1.1-P1.3 implemented
-on `dev_0.12` (see `docs/release_plan_0.12.md` and `CHANGELOG.md`), P1.4 /
+in **0.12.0** (see `docs/release_plan_0.12.md` and `CHANGELOG.md`), P1.4 /
 P2 research deferred
 Target: **0.12.0** for the full plan; a small P0 patch may ship as **0.11.1**
 

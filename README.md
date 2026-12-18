@@ -17,7 +17,7 @@
 - [Installation](#installation) · [Runtime: ONNX Runtime](#runtime-onnx-runtime)
 - [Quick start](#quick-start-python) (Python · Rust)
 - [Routing modes](#routing-modes)
-- [Performance](#performance) (CPU vs CUDA vs quantization)
+- [Performance](#performance) (CPU vs CUDA vs quantization) · [0.12 model-path performance](#012-model-path-performance)
 - [Formula OCR](#formula-ocr) · [OCR batching](#ocr-batching)
 - [Office documents](#office-documents) · [Output contract](#output-contract)
 - [Format detection](#format-detection)
@@ -235,7 +235,7 @@ bytes today, every other format asks for a path.
 src/
 ├── lib.rs            crate root & re-exports
 ├── config.rs         ConverterConfig · RoutingMode · Device/Precision · runtime_plan
-├── engine.rs         OnnxEngine (lazy model manager: TexTeller/Layout/OCR/Table/POTATR)
+├── engine.rs         OnnxEngine (lazy model manager: TexTeller/Layout/OCR/Table/POTATR + OCR cache)
 ├── converter.rs      HybridConverter (core PDF/Office pipeline + binary-sniffed text fallback)
 ├── format.rs         InputFormat — magic/ZIP/OLE2/JATS detection, the one dispatch decision
 ├── report.rs         RunStatus · IssueKind · Stage · StageTiming · ConversionReport · ConvertedOutput
@@ -261,7 +261,7 @@ src/
 ├── office_images.rs  Office picture staging (IR walk + package fallback)
 ├── assets.rs         okf-asset:// staging store
 ├── documents.rs      ConvertedDocument + frontmatter
-├── runtime.rs        ONNX Runtime discovery (embroider's locator, once per process)
+├── runtime.rs        ONNX Runtime discovery (embroider's locator, once per process) + execution_providers() probe
 ├── hub_cache.rs      Pinned HuggingFace hub-cache fetch/cache probe (embroider shared surface)
 ├── pipeline.rs       ingest_document / ingest_with_converter (warm) / convert_directory
 ├── progress.rs       Phase / PhaseEvent — the (phase, event) progress contract
@@ -300,6 +300,36 @@ Takeaways:
   faster, and 29/30 exact parity with fp32. int8 + CUDA is 1.8× slower
   (dequant/memcpy overhead) and warned against.
 - **Batching is provider-gated**: chunked rec is 6.3× faster on CUDA but was measured 4.8× *slower* on CPU — CPU sessions keep the exact single-line path (byte-identical tensors).
+
+### 0.12 model-path performance
+
+Single-run CPU timings on the 5-page `2608.05540` fixture (ORT 1.28.1, same
+config as the model goldens; models + conversion included):
+
+| Mode | 0.10.4 baseline | 0.12.0 |
+|---|---:|---:|
+| Surgical | 994 s | **~203 s** |
+| Auto | 385 s | **~199 s** |
+
+- Surgical and refined TexTeller crops use area-scaled decode budgets
+  (48–192 tokens), early repetition-loop rejection, plausibility gating and
+  in-memory crops instead of per-crop PNG round-trips.
+- Decoder KV-cache `present.*` `DynValue` handles are chained directly into
+  the next step's `past_key_values.*` inputs rather than copied through host
+  arrays every token.
+- OCR runs one page-level detection + recognition pass per rendered page;
+  overlapping regions claim recognized lines once by geometry, and scanned
+  tables reuse the same page lines in crop-local coordinates.
+- `OnnxEngine::ocr_lines` has a bounded content-hash LRU cache
+  (`ocr_cache_max_entries=32`, `ocr_cache_max_bytes=8 MiB`; set entries `0`
+  to disable), keyed by image content plus OCR language/model paths.
+- TensorRT joins embroider's CUDA/ROCm/DirectML/OpenVINO/CoreML provider map;
+  non-registerable accelerators log and fall back to CPU.
+  `bobine::runtime::execution_providers()` probes the loaded runtime.
+
+Full numbers and deliberate golden changes are in
+[docs/benchmarks.md](https://github.com/opticsWolf/bobine/blob/main/docs/benchmarks.md)
+and [CHANGELOG.md](https://github.com/opticsWolf/bobine/blob/main/CHANGELOG.md).
 
 ## Formula OCR
 
@@ -340,7 +370,11 @@ shared embroider crate since v0.5.10).
 
 Zero config needed; explicit per-slot overrides: `layout_ort_providers`,
 `ocr_ort_providers`, `table_ort_providers`, `encoder_ort_providers`,
-`decoder_ort_providers`. To also run fp32 formula decode on the GPU, set
+`decoder_ort_providers`. Provider lists accept `cuda`, `tensorrt`/`trt`,
+`rocm`, `directml`, `openvino`, `coreml` and `cpu`; non-CUDA accelerators
+are opt-in and fall back to CPU if the loaded ONNX Runtime library cannot
+register them. `bobine::runtime::execution_providers()` reports what the
+loaded runtime supports. To also run fp32 formula decode on the GPU, set
 `ort_providers=["CUDAExecutionProvider", "CPUExecutionProvider"]` (the
 default); for the CUDA speed tier add `model_precision=ModelPrecision::Fp16`.
 Int8 + CUDA is discouraged and warned against; so is fp16 without CUDA.
@@ -387,6 +421,10 @@ OCR recognition runs line crops in chunks of 32 on accelerators (6.3x faster
 on CUDA, measured) while CPU-only sessions keep the exact single-line path —
 provider-gated batching, byte-identical tensors on CPU (v0.4.28, see
 [benchmarks](https://github.com/opticsWolf/bobine/blob/main/docs/benchmarks.md)).
+Since 0.12.0, text/layout regions share one page-level detection +
+recognition pass instead of re-cropping per region, and `ocr_lines` results
+are cached in a bounded content-hash LRU (`ocr_cache_max_entries` /
+`ocr_cache_max_bytes`).
 
 ## Office documents
 
@@ -504,7 +542,7 @@ for unreferenced figures. Office docs additionally stage pictures into
 ## Testing
 
 ```bash
-cargo test                # 263 lib tests (2 ignored; ORT_DYLIB_PATH required — no dylib = abort)
+cargo test                # 272 lib tests (2 ignored; ORT_DYLIB_PATH required — no dylib = abort)
 cargo test --test test_office --test test_excel --test test_golden   # no models needed
 cargo test --features cli --test test_cli                           # CLI binary exports
 ORT_DYLIB_PATH=... cargo test --test test_converter                 # incl. full-paper AUTO run
@@ -523,12 +561,13 @@ maturin develop
 python -m unittest discover -s python/tests
 ```
 
-86 tests covering the runtime decision (a fresh interpreter keeps
+87 tests covering the runtime decision (a fresh interpreter keeps
 `onnxruntime` out of `sys.modules`), the device/precision vocabulary, the
 warm converter's reuse and release, the host's pool and routes, format
 detection and `convert_bytes`, `convert_document` outputs and phase hooks,
-that `__init__.pyi` still describes the real object, and that the site's
-version matches `Cargo.toml`. CI runs it in the linux wheel job.
+OCR cache configuration, that `__init__.pyi` still describes the real object,
+and that the site's version matches `Cargo.toml`. CI runs it in the linux
+wheel job.
 
 ## Docs
 

@@ -5,6 +5,11 @@ in Rust (`bobine_rs` crate) with Python bindings via PyO3/maturin
 (`import bobine`). This document explains how the pieces fit, the data
 flows, and the non-obvious invariants.
 
+> Current release: **0.12.0**. The model-path changes (bounded/gated
+> TexTeller decodes, direct KV-cache chaining, in-memory formula crops,
+> page-level OCR + bounded content-hash OCR cache, provider fallback/probe)
+> are integrated in the sections below; 0.12 adds no breaking API change.
+
 > Template: `legacy/docs/architecture.md` (pure-Python bobine v0.2.0).
 
 ---
@@ -50,7 +55,7 @@ src/
 ├── progress.rs       Phase / PhaseEvent progress contract
 ├── engine.rs         OnnxEngine — lazy model manager
 │                     (TexTeller/Layout/OCR/Table/POTATR slots + provider
-│                     resolution + model_status)
+│                     resolution + model_status + bounded OCR result cache)
 ├── converter.rs      HybridConverter — core PDF/Office pipeline (~4.1 kLOC,
 │                     split into claim_ranks / assign_glyph_owners /
 │                     assign_region_lines / repair_seams / caption_block /
@@ -103,7 +108,8 @@ src/
 ├── documents.rs      ConvertedDocument + YAML frontmatter (ingest layer)
 ├── runtime.rs        Where ONNX Runtime comes from: bootstrap over
 │                     embroider's locator once per process, CUDA-DLL dirs,
-│                     {dylib, source, version, set_by, cuda_dirs} report
+│                     {dylib, source, version, set_by, cuda_dirs} report;
+│                     execution_providers() probe for loaded EPs
 ├── hub_cache.rs      Pinned HuggingFace hub-cache fetch/cache probe
 ├── pipeline.rs       ingest_document / ingest_with_converter (warm path) /
 │                     convert_directory / progress hooks
@@ -634,7 +640,7 @@ error. Set `ORT_DYLIB_PATH` explicitly in CI/dev (e.g. the venv's
 
 Three layers:
 
-1. **Unit tests** (`#[cfg(test)]` modules, 263 lib tests, 2 ignored): pure logic —
+1. **Unit tests** (`#[cfg(test)]` modules, 272 lib tests, 2 ignored): pure logic —
    tables parsing, splice/ws_replace, math-font/unicode classifiers,
    TexTeller preprocessing shape/range, white-border trim, LetterBox,
    IoU/NMS, config serde round-trip, Excel renderers (GFM/CSV/JSON schema),
@@ -649,8 +655,9 @@ Three layers:
    paths, PDF fast paths incl. the ~2 min full-paper AUTO run), plus the
    0.11 suites `test_source` (10), `test_convert_document` (5), `test_cli`
    (4), `test_jats` (4), `test_phases` (3), `test_pipeline_sources` (2)
-   and `test_potatr` (1). `test_golden_models` pins Auto/Surgical output
-   (opt-in with `--ignored`).
+   and `test_potatr` (1); 0.12 adds OCR cache/provider tests inside the lib
+   suite. `test_golden_models` pins Auto/Surgical output (opt-in with
+   `--ignored`; `BOBINE_GOLDEN_FIXTURES=a,b` restricts a run/update).
 3. **Python bindings** (`python/tests/`, standard-library `unittest`, no
    pytest, no models): a fresh interpreter keeps `onnxruntime` out of
    `sys.modules` and still finds the library; the device/precision words,
@@ -660,8 +667,8 @@ Three layers:
    model-free conversion through `python -m bobine.serve`; that
    `__init__.pyi` still describes the real object; and the site
    badge/pyproject version guard and that the release matrix still covers
-   every Python bobine claims to support (86 tests, 1 skipped). CI runs it in
-   the linux wheel job.
+   every Python bobine claims to support (87 tests, 2 skipped here). CI runs it
+   in the linux wheel job.
 
    Run: `maturin develop` + `python -m unittest discover -s python/tests`.
 

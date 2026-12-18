@@ -74,7 +74,7 @@ exporters, CLI and baseline.
 - [ ] Plain-text and HTML exporters; token-aware chunking behind a feature.
 - [ ] Remaining complexity cleanup (`extract_embedded_math_sources` and peers).
 
-## Implementation status (in progress on `dev_0.12`)
+## Implementation status (0.12.0)
 
 - P0 complete: bounded/gated Surgical decodes, repetition early stop,
   budget-without-EOS rejection, tight 0 pt Surgical crops, in-memory
@@ -115,13 +115,45 @@ Keep review/implementation loops short:
   cli` and `--features extension-module`, targeted tests and the Python suite
   green; full release verification happens once before tagging.
 
-## Release checklist (fill in near the cut)
+## Release checklist (0.12.0 cut)
 
-- [ ] Version `0.12.0` in `Cargo.toml`, `pyproject.toml`, `Cargo.lock`.
-- [ ] CHANGELOG entry with migration/behaviour notes (OCR and Surgical golden
+- [x] Version `0.12.0` in `Cargo.toml`, `pyproject.toml`, `Cargo.lock`.
+- [x] CHANGELOG entry with migration/behaviour notes (OCR and Surgical golden
       changes listed explicitly).
-- [ ] README, quickref, architecture, IR JSON doc and site updated.
-- [ ] `cargo semver-checks --baseline-version 0.11.0 --release-type minor`.
-- [ ] Short benchmark table + deliberate model-golden verification recorded.
-- [ ] Packaging (`cargo package --list`, dry-run) and wheel build.
+- [x] README, quickref, architecture, IR JSON doc and site updated.
+- [x] `cargo semver-checks check-release --baseline-version 0.11.0
+      --release-type minor`: 208 checks pass, 71 skipped; no semver update
+      required.
+- [x] Short benchmark table + deliberate model-golden verification recorded
+      (`docs/benchmarks.md`; targeted `2608.05540` Auto/Surgical and
+      `scanned_page` goldens all pass).
+- [x] Packaging (`cargo package --list`: 133 files, fixtures/goldens excluded;
+      `cargo publish --dry-run`; wheel build
+      `bobine-0.12.0-cp313-cp313-win_amd64.whl`).
+- [x] Unit, integration, CLI, clippy and Python suite checks recorded below.
 - [ ] Merge to `main`, tag `v0.12.0`, publish, deploy docs.
+
+### 0.12.0 verification record
+
+- `cargo fmt --all -- --check`: clean.
+- `cargo clippy --release --features cli --all-targets`: clean apart from
+  pre-existing manifest/unused-dependency warnings; `--features
+  extension-module`: clean apart from the same manifest warnings.
+- `cargo test --release --lib -j 4`: 272 passed, 0 failed, 2 ignored.
+- `cargo test --release --features cli -j 4`: lib 272 passed / 2 ignored;
+  integration targets passed (cli 4, convert_document 5, converter 7 incl.
+  the 207 s full-paper fast path, excel 6, golden 2, mml 1, office 12,
+  phases 3, pipeline_sources 2, potatr 1, rapid_table 1, source 10; ignored
+  model/parity tests remain ignored). The only failures in the unfiltered
+  run are corpus-dependent tests (`test_bench_ocr::gt_census_matches_mathml_counts`
+  and the four `test_jats` corpus tests) because the git-ignored
+  `ikat-corpus/` fixture directory is not present in this worktree; their
+  non-corpus tests pass, and CI does not run those two targets.
+- Python wheel installed in a throwaway venv: package metadata `0.12.0`;
+  `python -m unittest discover -s python/tests`: 87 tests, 2 skipped, OK.
+- Targeted model goldens (CPU, ORT 1.28.1):
+  - `2608.05540` Auto fixture update/check: 199.40 s, 243 → 237 blocks.
+  - `scanned_page` Auto + Surgical: both match in 8.60 s total.
+- Benchmarks: Surgical ~203 s (vs 994.34 s), Auto ~199 s (vs 385.29 s) on
+  `2608.05540`; `formula_sample.png` fp32 `--reps 10` output identical at
+  0.94 s minimum.

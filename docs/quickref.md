@@ -5,6 +5,10 @@ Python bindings; the Python package imports with **zero ML dependencies**
 (no torch, no optimum, no opencv) and degrades gracefully when optional
 models are missing.
 
+> Current release: **0.12.0** (model-path performance and OCR correctness).
+> 0.12 is additive: existing config wire formats and public APIs stay
+> compatible.
+
 > Template: `legacy/docs/quickref.md` (pure-Python bobine v0.2.0).
 
 ## Install
@@ -488,6 +492,31 @@ Errors are `RuntimeError` with stable prefixes: `JATS error: XML parse: …`
 (malformed XML), `JATS error: not a JATS article` (root isn't `<article>`).
 Output dollars are guaranteed balanced (conversion fails otherwise).
 
+## Performance and OCR (0.12.0)
+
+- **Surgical / TexTeller.** Formula decodes use an area-scaled budget
+  (48–192 tokens), reject repetition loops early, require an EOS or stay
+  within budget, apply `plausible_display_latex` before splicing, and feed
+  in-memory crops to TexTeller (no `_formula_*` PNG round-trip). Decoder KV
+  caches chain `present.*` `DynValue` handles directly; greedy output is
+  unchanged.
+- **Page-level OCR.** Scanned pages run PP-OCR detection + width-bucketed
+  recognition once per rendered page, then assign lines to regions/tables by
+  geometry and claim each line once. OCR reading order groups same-row lines
+  by y-center before x; line starts are no longer clipped.
+- **OCR cache.** `ocr_cache_max_entries` (32) and `ocr_cache_max_bytes`
+  (8 MiB) bound an LRU cache keyed by image content hash + OCR language/model
+  paths; `ocr_cache_max_entries=0` disables it. Cache clears on `close()` or
+  OCR model-path changes.
+- **Provider fallback.** `tensorrt`/`trt` joins `cuda`, `rocm`, `directml`,
+  `openvino`, `coreml` and `cpu`; unavailable EPs warn and fall back to CPU.
+  `bobine::runtime::execution_providers()` reports what the loaded runtime
+  supports.
+- **Measured (CPU, ORT 1.28.1, `2608.05540`):** Surgical ~203 s (baseline
+  994 s), Auto ~199 s (baseline 385 s); `formula_sample.png` fp32 minimum
+  0.94 s with identical output; `scanned_page` Auto + Surgical goldens match
+  in 8.6 s total.
+
 ## OCR sanitizer (v0.6.1)
 
 ONNX-path markdown passes through `sanitize.rs` when
@@ -637,9 +666,9 @@ probe, and — since 0.9 — the one runtime locator and CUDA-DLL preparation
 ## Testing
 
 ```bash
-cargo test                 # 263 lib (2 ignored; ORT_DYLIB_PATH required) + integration suites
+cargo test                 # 272 lib (2 ignored; ORT_DYLIB_PATH required) + integration suites
 ORT_DYLIB_PATH=... cargo test --test test_converter   # incl. full-paper AUTO run
-maturin develop && python -m unittest discover -s python/tests   # 86 bindings tests (stdlib, no pytest)
+maturin develop && python -m unittest discover -s python/tests   # 87 bindings tests (stdlib, no pytest)
 ```
 
 The bindings tests cover what only an interpreter can show: a fresh

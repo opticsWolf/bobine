@@ -1,9 +1,16 @@
 # Changelog — bobine
 
-## Unreleased — 0.12.0
+## 0.12.0 — 2026-12-18
 
-Performance and correctness release for the Surgical, TexTeller and OCR
-paths (detailed motivation in `docs/improvement_plan_surgical_ocr.md`).
+The 0.12.0 performance and correctness release for the Surgical, TexTeller
+and OCR paths (motivation and root-cause analysis in
+`docs/improvement_plan_surgical_ocr.md`; release record in
+`docs/release_plan_0.12.md`). No API-breaking changes: the new OCR cache
+fields are additive on `#[non_exhaustive]` config groups, and existing
+JSON/TOML configs continue to parse. Deliberate golden updates are listed
+below. On the 5-page `2608.05540` CPU fixture, Surgical drops from 994 s to
+~203 s and Auto from 385 s to ~199 s; scanned-page OCR no longer clips line
+starts.
 
 ### Fixed
 
