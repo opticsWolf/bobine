@@ -23,7 +23,8 @@
 //   ORT_DYLIB_PATH=<onnxruntime.dll> \
 //     cargo test --release --test test_golden_models -- --ignored --test-threads=1
 // Record goldens after an *intentional* output change: add
-// BOBINE_UPDATE_GOLDENS=1 to the line above.
+// BOBINE_UPDATE_GOLDENS=1 to the line above. `BOBINE_GOLDEN_FIXTURES=scanned_page`
+// (or comma-separated fixture names) restricts a run/update to specific fixtures.
 
 use std::path::{Path, PathBuf};
 
@@ -232,8 +233,21 @@ fn run_mode(mode: RoutingMode, tag: &str) {
     let config = mode_config(mode);
     let cache = cache_dir();
 
+    // Optional comma-separated fixture filter for targeted golden runs/updates
+    // (e.g. BOBINE_GOLDEN_FIXTURES=scanned_page), avoiding the slow full corpus.
+    let only: Option<Vec<String>> = std::env::var("BOBINE_GOLDEN_FIXTURES").ok().map(|s| {
+        s.split(',')
+            .map(|n| n.trim().to_string())
+            .filter(|n| !n.is_empty())
+            .collect()
+    });
     let mut mismatches: Vec<String> = Vec::new();
     for name in FIXTURES {
+        if let Some(only) = &only
+            && !only.iter().any(|n| n == name)
+        {
+            continue;
+        }
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures")
             .join(format!("{name}.pdf"));

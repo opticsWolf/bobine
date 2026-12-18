@@ -12,7 +12,7 @@ use tracing::info;
 use crate::config::{ConverterConfig, RoutingMode};
 use crate::error::{BobineError, Result};
 use crate::rapid_layout::RapidLayout;
-use crate::rapid_ocr::RapidOcr;
+use crate::rapid_ocr::{OcrLine, RapidOcr};
 use crate::tex_teller::TexTeller;
 
 /// Session-builder entrypoint shared by every slot: the crate's session
@@ -33,7 +33,42 @@ pub(crate) fn session_builder(
     let tuned = vision_policy()
         .apply(builder)
         .map_err(|e| BobineError::Ort(e.to_string()))?;
-    Ok(embroider::apply_providers(tuned, providers))
+    Ok(apply_providers(tuned, providers))
+}
+
+/// Apply the shared provider names (embroider's CUDA/ROCm/DirectML/OpenVINO/
+/// CoreML map) plus TensorRT, which embroider 0.17 does not map yet. Uses the
+/// same clone-and-fallback contract: when the loaded ORT library cannot
+/// register the requested accelerators, the untouched builder runs on CPU.
+fn apply_providers(
+    builder: ort::session::builder::SessionBuilder,
+    providers: &[String],
+) -> ort::session::builder::SessionBuilder {
+    use ort::ep::ExecutionProviderDispatch;
+    let mut eps: Vec<ExecutionProviderDispatch> = Vec::new();
+    for p in providers {
+        let l = p.to_ascii_lowercase();
+        if matches!(l.as_str(), "tensorrtexecutionprovider" | "tensorrt" | "trt") {
+            eps.push(ort::ep::TensorRT::default().build());
+            continue;
+        }
+        if let embroider::ProviderMapping::Accelerator(dispatch) = embroider::map_provider(p) {
+            eps.push(dispatch);
+        }
+    }
+    if eps.is_empty() {
+        return builder;
+    }
+    let attempt = builder.clone();
+    match attempt.with_execution_providers(eps) {
+        Ok(configured) => configured,
+        Err(e) => {
+            tracing::warn!(
+                "accelerator providers unavailable in this ONNX Runtime library ({e:#}); using CPU"
+            );
+            builder
+        }
+    }
 }
 
 /// The one session policy every vision slot gets (via `session_builder`).
@@ -84,6 +119,122 @@ fn hf_fetch(
     crate::hub_cache::hub_fetch(cache_dir, repo.0, repo.1, filename, what, revision)
 }
 
+/// One cached OCR result keyed by image content hash + OCR configuration.
+struct OcrCacheEntry {
+    key: u64,
+    lines: Vec<OcrLine>,
+    bytes: usize,
+}
+
+/// Bounded LRU cache for `ocr_lines` results. Entries are small (recognized
+/// line strings + boxes), keyed by a content hash of the input image plus
+/// the OCR config/model paths so config or model changes miss cleanly.
+struct OcrCache {
+    entries: Vec<OcrCacheEntry>,
+    bytes: usize,
+    max_entries: usize,
+    max_bytes: usize,
+}
+
+impl OcrCache {
+    fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            entries: Vec::new(),
+            bytes: 0,
+            max_entries,
+            max_bytes,
+        }
+    }
+
+    fn enabled(&self) -> bool {
+        self.max_entries > 0 && self.max_bytes > 0
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.bytes = 0;
+    }
+
+    fn get(&mut self, key: u64) -> Option<Vec<OcrLine>> {
+        let pos = self.entries.iter().position(|e| e.key == key)?;
+        let entry = self.entries.remove(pos);
+        let lines = entry.lines.clone();
+        self.entries.push(entry); // most-recently-used at the back
+        Some(lines)
+    }
+
+    fn insert(&mut self, key: u64, lines: &[OcrLine]) {
+        if !self.enabled() {
+            return;
+        }
+        let bytes: usize = lines
+            .iter()
+            .map(|l| std::mem::size_of::<OcrLine>() + l.text.capacity())
+            .sum();
+        if bytes > self.max_bytes {
+            return;
+        }
+        if let Some(pos) = self.entries.iter().position(|e| e.key == key) {
+            let old = self.entries.remove(pos);
+            self.bytes = self.bytes.saturating_sub(old.bytes);
+        }
+        while !self.entries.is_empty()
+            && (self.entries.len() >= self.max_entries || self.bytes + bytes > self.max_bytes)
+        {
+            let old = self.entries.remove(0);
+            self.bytes = self.bytes.saturating_sub(old.bytes);
+        }
+        self.bytes += bytes;
+        self.entries.push(OcrCacheEntry {
+            key,
+            lines: lines.to_vec(),
+            bytes,
+        });
+    }
+}
+
+fn mix_hash(h: &mut u64, v: u64) {
+    *h = (*h ^ v).wrapping_mul(0x100000001b3).rotate_left(27);
+}
+
+fn mix_hash_bytes(h: &mut u64, bytes: &[u8]) {
+    let (chunks, remainder) = bytes.as_chunks::<8>();
+    for chunk in chunks {
+        mix_hash(h, u64::from_le_bytes(*chunk));
+    }
+    for &b in remainder {
+        mix_hash(h, b as u64);
+    }
+}
+
+/// Content hash of an OCR input image + OCR configuration (language, model
+/// paths/versions). A narrow fast hash is fine here: the cache is in-memory,
+/// per-engine, and bounded; a collision can only return an equivalent OCR
+/// result (and we include image dimensions/length).
+fn ocr_cache_key(
+    img: &image::DynamicImage,
+    ocr_lang: &str,
+    det_path: Option<&Path>,
+    rec_path: Option<&Path>,
+) -> u64 {
+    let mut h = 0xcbf29ce484222325u64;
+    mix_hash(&mut h, ((img.width() as u64) << 32) | img.height() as u64);
+    let bytes = img.as_bytes();
+    mix_hash(&mut h, bytes.len() as u64);
+    mix_hash_bytes(&mut h, bytes);
+    mix_hash_bytes(&mut h, ocr_lang.as_bytes());
+    mix_hash_bytes(&mut h, OCR_REPO.0.as_bytes());
+    mix_hash_bytes(&mut h, OCR_REPO.1.as_bytes());
+    mix_hash_bytes(&mut h, OCR_REV.as_bytes());
+    if let Some(p) = det_path {
+        mix_hash_bytes(&mut h, p.to_string_lossy().as_bytes());
+    }
+    if let Some(p) = rec_path {
+        mix_hash_bytes(&mut h, p.to_string_lossy().as_bytes());
+    }
+    h
+}
+
 /// Manages the ONNX model lifecycle with lazy loading.
 pub struct OnnxEngine {
     config: ConverterConfig,
@@ -96,6 +247,9 @@ pub struct OnnxEngine {
 
     /// RapidOCR text detection + recognition (loaded on demand).
     ocr: Option<RapidOcr>,
+
+    /// Bounded content-hash LRU cache of OCR results.
+    ocr_cache: OcrCache,
 
     /// RapidTable table-structure recognition (loaded on demand, lazily —
     /// only when a scanned table region is actually encountered).
@@ -136,6 +290,7 @@ impl OnnxEngine {
         self.ocr = None;
         self.table = None;
         self.potatr = None;
+        self.ocr_cache.clear();
     }
 
     /// Whether any ONNX session is already open.
@@ -188,6 +343,10 @@ impl OnnxEngine {
             tex_teller: None,
             layout: None,
             ocr: None,
+            ocr_cache: OcrCache::new(
+                config.models.ocr_cache_max_entries,
+                config.models.ocr_cache_max_bytes,
+            ),
             table: None,
             potatr: None,
             cache_dir: cache_dir.to_path_buf(),
@@ -206,8 +365,13 @@ impl OnnxEngine {
 
     /// Set paths for RapidOCR detection + recognition ONNX models.
     pub fn set_ocr_models(&mut self, det: &Path, rec: &Path) {
+        let changed =
+            self.ocr_det_path.as_deref() != Some(det) || self.ocr_rec_path.as_deref() != Some(rec);
         self.ocr_det_path = Some(det.to_path_buf());
         self.ocr_rec_path = Some(rec.to_path_buf());
+        if changed {
+            self.ocr_cache.clear();
+        }
     }
 
     /// Set an explicit SLANet-plus table-structure ONNX model path.
@@ -470,13 +634,25 @@ impl OnnxEngine {
         image_path: &Path,
         max_tokens: usize,
     ) -> Result<Option<String>> {
+        let img = image::open(image_path)
+            .map_err(|e| crate::error::BobineError::Ort(format!("image open: {e}")))?;
+        self.recognize_formula_image_capped(&img, max_tokens)
+    }
+
+    /// Like [`recognize_formula_capped`] but takes an in-memory crop instead
+    /// of a PNG path, avoiding a save/reopen round-trip per formula.
+    pub fn recognize_formula_image_capped(
+        &mut self,
+        image: &image::DynamicImage,
+        max_tokens: usize,
+    ) -> Result<Option<String>> {
         self.ensure_tex_teller()?;
         let tt = self.tex_teller.as_mut().unwrap();
         let prev = std::mem::replace(&mut tt.max_tokens, max_tokens.clamp(16, 1024));
-        let r = tt.recognize(image_path);
+        let r = tt.recognize_image_checked(image);
         // Restore even on error so a failed crop cannot clamp later pages.
         self.tex_teller.as_mut().unwrap().max_tokens = prev;
-        Ok(Some(r?))
+        r
     }
 
     // ------------------------------------------------------------------
@@ -577,12 +753,24 @@ impl OnnxEngine {
         Ok(())
     }
 
-    pub fn ocr_lines(
-        &mut self,
-        img: &image::DynamicImage,
-    ) -> Result<Vec<crate::rapid_ocr::OcrLine>> {
+    pub fn ocr_lines(&mut self, img: &image::DynamicImage) -> Result<Vec<OcrLine>> {
         self.ensure_ocr()?;
-        self.ocr.as_mut().unwrap().detect_and_recognize(img)
+        let cache = &mut self.ocr_cache;
+        if !cache.enabled() {
+            return self.ocr.as_mut().unwrap().detect_and_recognize(img);
+        }
+        let key = ocr_cache_key(
+            img,
+            &self.config.models.ocr_lang,
+            self.ocr_det_path.as_deref(),
+            self.ocr_rec_path.as_deref(),
+        );
+        if let Some(lines) = cache.get(key) {
+            return Ok(lines);
+        }
+        let lines = self.ocr.as_mut().unwrap().detect_and_recognize(img)?;
+        self.ocr_cache.insert(key, &lines);
+        Ok(lines)
     }
 
     // ------------------------------------------------------------------
@@ -656,6 +844,64 @@ mod tests {
                 .map(|e| e.to_string())
                 .unwrap_or_default()
         );
+    }
+
+    /// Every opt-in accelerator name (including TensorRT) must build a
+    /// session on a CPU-only library by falling back to CPU.
+    #[test]
+    fn non_cuda_provider_requests_degrade_gracefully() {
+        if std::env::var("ORT_DYLIB_PATH").is_err() {
+            eprintln!("skipped: ORT_DYLIB_PATH not set");
+            return;
+        }
+        for name in [
+            "ROCMExecutionProvider",
+            "DirectMLExecutionProvider",
+            "OpenVINOExecutionProvider",
+            "CoreMLExecutionProvider",
+            "TensorRTExecutionProvider",
+        ] {
+            let result = session_builder(&[name.to_string(), "CPUExecutionProvider".to_string()]);
+            assert!(
+                result.is_ok(),
+                "{name} request must fall back to cpu: {}",
+                result
+                    .as_ref()
+                    .err()
+                    .map(|e| e.to_string())
+                    .unwrap_or_default()
+            );
+        }
+    }
+
+    #[test]
+    fn gpu_encoder_cpu_decoder_split_resolves_per_slot() {
+        let cfg = ConverterConfig {
+            runtime: crate::config::RuntimeOpts {
+                device: crate::config::Device::Cuda,
+                ..Default::default()
+            },
+            providers: ProviderOpts {
+                encoder_ort_providers: Some(vec![
+                    "CUDAExecutionProvider".into(),
+                    "CPUExecutionProvider".into(),
+                ]),
+                decoder_ort_providers: Some(vec!["CPUExecutionProvider".into()]),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let plan = cfg.runtime_plan(Some(true));
+        assert_eq!(
+            plan.encoder.providers.as_deref().unwrap(),
+            ["CUDAExecutionProvider", "CPUExecutionProvider"]
+        );
+        assert_eq!(plan.encoder.policy, "explicit");
+        assert_eq!(
+            plan.decoder.providers.as_deref().unwrap(),
+            ["CPUExecutionProvider"]
+        );
+        assert_eq!(plan.decoder.policy, "explicit");
     }
 
     #[test]
@@ -845,6 +1091,76 @@ mod tests {
                 .files
                 .contains_key(crate::rapid_table::SLANET_PLUS_FILENAME)
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn test_ocr_line(text: &str) -> crate::rapid_ocr::OcrLine {
+        crate::rapid_ocr::OcrLine {
+            box_points: [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]],
+            text: text.to_string(),
+            confidence: 0.9,
+        }
+    }
+
+    #[test]
+    fn ocr_cache_lru_bounds_entries_and_bytes() {
+        let mut cache = OcrCache::new(2, 4096);
+        cache.insert(1, &[test_ocr_line("one")]);
+        cache.insert(2, &[test_ocr_line("two")]);
+        // Touch key 1 so key 2 becomes the eviction victim.
+        assert!(cache.get(1).is_some());
+        assert!(cache.get(99).is_none());
+        cache.insert(3, &[test_ocr_line("three")]);
+        assert_eq!(cache.entries.len(), 2);
+        assert!(cache.get(1).is_some());
+        assert!(cache.get(2).is_none());
+        assert!(cache.get(3).is_some());
+
+        // Byte budget: a single oversized entry is not cached, and small
+        // budget evicts older entries.
+        let mut byte_bound = OcrCache::new(8, 200);
+        byte_bound.insert(10, &[test_ocr_line("small")]);
+        byte_bound.insert(11, &[test_ocr_line(&"x".repeat(500))]);
+        assert_eq!(byte_bound.entries.len(), 1);
+        assert_eq!(byte_bound.entries[0].key, 10);
+        assert!(byte_bound.bytes <= 200);
+
+        // max_entries = 0 disables caching.
+        let mut disabled = OcrCache::new(0, 4096);
+        disabled.insert(1, &[test_ocr_line("no")]);
+        assert!(disabled.entries.is_empty());
+        assert!(disabled.get(1).is_none());
+    }
+
+    #[test]
+    fn ocr_cache_key_tracks_content_and_config() {
+        let a = image::DynamicImage::new_rgb8(10, 10);
+        let mut rgb = image::RgbImage::new(10, 10);
+        rgb.put_pixel(0, 0, image::Rgb([1, 2, 3]));
+        let b = image::DynamicImage::ImageRgb8(rgb);
+        let k1 = ocr_cache_key(&a, "en", None, None);
+        let k2 = ocr_cache_key(&b, "en", None, None);
+        let k3 = ocr_cache_key(&a, "ch", None, None);
+        let k4 = ocr_cache_key(&a, "en", Some(Path::new("det.onnx")), None);
+        assert_ne!(k1, k2, "different pixels hash differently");
+        assert_ne!(k1, k3, "language change invalidates");
+        assert_ne!(k1, k4, "model path change invalidates");
+    }
+
+    #[test]
+    fn ocr_cache_clears_on_model_change_and_close() {
+        let dir = std::env::temp_dir().join(format!("bobine-ocrcache-{}", std::process::id()));
+        let engine_dir = dir.join("models");
+        std::fs::create_dir_all(&engine_dir).unwrap();
+        let cfg = ConverterConfig::default();
+        let mut engine = OnnxEngine::new(&cfg, &engine_dir);
+        engine.ocr_cache.insert(7, &[test_ocr_line("cached")]);
+        assert_eq!(engine.ocr_cache.entries.len(), 1);
+        engine.set_ocr_models(Path::new("d.onnx"), Path::new("r.onnx"));
+        assert!(engine.ocr_cache.entries.is_empty());
+        engine.ocr_cache.insert(7, &[test_ocr_line("cached")]);
+        engine.close();
+        assert!(engine.ocr_cache.entries.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

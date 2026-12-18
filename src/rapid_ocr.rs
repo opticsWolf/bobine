@@ -307,6 +307,63 @@ fn ctc_greedy_decode(
     Some((text.trim().to_string(), avg_conf))
 }
 
+/// Sort detected lines into reading order: cluster lines into visual rows by
+/// y-center (tolerance half a line height), rows top-to-bottom, and lines
+/// within a row left-to-right by their left x.
+fn sort_lines_reading_order(lines: &mut Vec<OcrLine>) {
+    if lines.len() < 2 {
+        return;
+    }
+    let metrics = |l: &OcrLine| {
+        let min_x = l.box_points.iter().map(|p| p[0]).fold(f32::MAX, f32::min);
+        let min_y = l.box_points.iter().map(|p| p[1]).fold(f32::MAX, f32::min);
+        let max_y = l
+            .box_points
+            .iter()
+            .map(|p| p[1])
+            .fold(f32::NEG_INFINITY, f32::max);
+        let cy = 0.5 * (min_y + max_y);
+        let h = (max_y - min_y).abs().max(1.0);
+        (min_x, cy, h)
+    };
+    let m: Vec<(f32, f32, f32)> = lines.iter().map(metrics).collect();
+    let mut order: Vec<usize> = (0..lines.len()).collect();
+    order.sort_by(|&a, &b| {
+        m[a].1
+            .partial_cmp(&m[b].1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    // Greedy row assignment: a line joins an existing row when its y-center
+    // is within half the smaller line height.
+    let mut rows: Vec<(f32, f32, Vec<usize>)> = Vec::new(); // (cy, h, indices)
+    for &i in &order {
+        let (_, cy, h) = m[i];
+        let reuse = rows
+            .iter()
+            .rposition(|(rcy, rh, _)| (cy - rcy).abs() <= 0.5 * rh.min(h));
+        match reuse {
+            Some(rid) => rows[rid].2.push(i),
+            None => rows.push((cy, h, vec![i])),
+        }
+    }
+    // Rows are top-to-bottom; within each row sort by left x.
+    let mut slots: Vec<Option<OcrLine>> = lines.drain(..).map(Some).collect();
+    let mut out: Vec<OcrLine> = Vec::with_capacity(slots.len());
+    for (_, _, mut row) in rows {
+        row.sort_by(|&a, &b| {
+            m[a].0
+                .partial_cmp(&m[b].0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        for i in row {
+            if let Some(line) = slots[i].take() {
+                out.push(line);
+            }
+        }
+    }
+    *lines = out;
+}
+
 /// A detected text region.
 #[derive(Debug, Clone)]
 pub struct OcrLine {
@@ -473,18 +530,10 @@ impl RapidOcr {
             }
         }
 
-        // Sort by reading order (top-to-bottom, left-to-right)
-        lines.sort_by(|a, b| {
-            let ay = a.box_points.iter().map(|p| p[1]).fold(f32::MAX, f32::min);
-            let by = b.box_points.iter().map(|p| p[1]).fold(f32::MAX, f32::min);
-            ay.partial_cmp(&by)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| {
-                    let ax = a.box_points.iter().map(|p| p[0]).fold(f32::MAX, f32::min);
-                    let bx = b.box_points.iter().map(|p| p[0]).fold(f32::MAX, f32::min);
-                    ax.partial_cmp(&bx).unwrap_or(std::cmp::Ordering::Equal)
-                })
-        });
+        // Sort by reading order (rows top-to-bottom, x left-to-right within a
+        // row). Grouping by y-center keeps slightly-skewed words of one line
+        // together; sorting raw min-y scrambled e.g. large title words.
+        sort_lines_reading_order(&mut lines);
 
         Ok(lines)
     }
@@ -940,6 +989,27 @@ mod tests {
         assert_eq!(batch[[0, 0, 0, 0]], 1.0);
         assert_eq!(batch[[0, 0, 0, 40]], 0.0); // zero padding
         assert_eq!(batch[[1, 2, 47, 63]], 2.0);
+    }
+
+    #[test]
+    fn reading_order_groups_same_row_before_sorting_by_x() {
+        let line = |text: &str, x: f32, y: f32, w: f32, h: f32| OcrLine {
+            box_points: [[x, y], [x + w, y], [x + w, y + h], [x, y + h]],
+            text: text.to_string(),
+            confidence: 0.9,
+        };
+        // Slightly different y offsets: raw min-y sorting would put "Page"
+        // first; row grouping keeps the title's word order.
+        let mut lines = vec![
+            line("Page", 200.0, 99.5, 40.0, 20.0),
+            line("Example", 40.0, 101.0, 60.0, 20.0),
+            line("Scanned", 120.0, 100.5, 60.0, 20.0),
+            line("An", 0.0, 100.0, 20.0, 20.0),
+            line("second row", 0.0, 140.0, 80.0, 20.0),
+        ];
+        sort_lines_reading_order(&mut lines);
+        let texts: Vec<&str> = lines.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!(texts, ["An", "Example", "Scanned", "Page", "second row"]);
     }
 
     #[test]

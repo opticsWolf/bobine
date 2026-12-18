@@ -5,6 +5,11 @@ in Rust (`bobine_rs` crate) with Python bindings via PyO3/maturin
 (`import bobine`). This document explains how the pieces fit, the data
 flows, and the non-obvious invariants.
 
+> Current release: **0.12.0**. The model-path changes (bounded/gated
+> TexTeller decodes, direct KV-cache chaining, in-memory formula crops,
+> page-level OCR + bounded content-hash OCR cache, provider fallback/probe)
+> are integrated in the sections below; 0.12 adds no breaking API change.
+
 > Template: `legacy/docs/architecture.md` (pure-Python bobine v0.2.0).
 
 ---
@@ -50,7 +55,7 @@ src/
 ├── progress.rs       Phase / PhaseEvent progress contract
 ├── engine.rs         OnnxEngine — lazy model manager
 │                     (TexTeller/Layout/OCR/Table/POTATR slots + provider
-│                     resolution + model_status)
+│                     resolution + model_status + bounded OCR result cache)
 ├── converter.rs      HybridConverter — core PDF/Office pipeline (~4.1 kLOC,
 │                     split into claim_ranks / assign_glyph_owners /
 │                     assign_region_lines / repair_seams / caption_block /
@@ -103,7 +108,8 @@ src/
 ├── documents.rs      ConvertedDocument + YAML frontmatter (ingest layer)
 ├── runtime.rs        Where ONNX Runtime comes from: bootstrap over
 │                     embroider's locator once per process, CUDA-DLL dirs,
-│                     {dylib, source, version, set_by, cuda_dirs} report
+│                     {dylib, source, version, set_by, cuda_dirs} report;
+│                     execution_providers() probe for loaded EPs
 ├── hub_cache.rs      Pinned HuggingFace hub-cache fetch/cache probe
 ├── pipeline.rs       ingest_document / ingest_with_converter (warm path) /
 │                     convert_directory / progress hooks
@@ -400,6 +406,13 @@ every CPU box (the dylib's own commit-time fallback warning was the only
 reveal). On CPU-only ONNX Runtime builds the probe is false and every slot
 resolves to plain CPU — zero cost, no config needed either way.
 
+Non-CUDA execution providers (`rocm`, `directml`, `openvino`, `coreml`,
+`tensorrt`) are accepted explicitly and mapped to ORT dispatches; bobine
+adds TensorRT to embroider's map and keeps the same clone-and-fallback
+contract, so an EP the loaded dylib cannot register degrades to CPU.
+`runtime::execution_providers()` probes what the loaded library supports.
+None of these EPs is a default; only CUDA has measured per-slot defaults.
+
 Ownership boundary with embroider (range `>=0.15, <0.18`, the crate
 version okfgraph pins): this engine takes the session policy
 (`SessionPolicy`), provider plumbing (`apply_providers`, `cuda_available`),
@@ -443,7 +456,8 @@ Invariants:
    tolerance) → horizontal runs (gap ≤1.5× median height) → vertical merge
    only when lines horizontally overlap, gap fits line spacing, and merged
    box stays sane. Multi-line display equations = one crop.
-3. **Recognition**: crop PNG → `TexTeller::recognize`:
+3. **Recognition**: in-memory crop → `TexTeller::recognize_image` (path-based
+   `recognize` stays as a thin wrapper; no PNG round-trip per crop):
    - trim white border (corner-sampled bg, threshold 15),
    - grayscale, fit within 448×448 (CatmullRom ≈ bicubic),
    - normalize `(x/255 − 0.9545467) / 0.15394445`, then pad bottom-right —
@@ -453,10 +467,15 @@ Invariants:
    - encoder → `last_hidden_state` [1, 1024, 768],
    - greedy autoregressive decode via `decoder_model_merged.onnx` with
      KV-cache: false-branch prefill over `[bos]`, then one token per step
-     with `use_cache_branch=true`. Decoder caches roll forward; encoder
-     cross-attention caches are pinned from the prefill (the true branch
-     emits a broken zero-batch encoder cache). ~26 ms/step flat vs
-     70→244 ms full-recompute; identical greedy output,
+     with `use_cache_branch=true`. The decoder `present.*` `DynValue`
+     handles are chained directly back as `past_key_values.*` inputs
+     (no per-token host extraction/copy), names are precomputed once, and
+     the one-token input buffer is reused; encoder cross-attention caches
+     are pinned from the prefill (the true branch emits a broken zero-batch
+     encoder cache). Greedy output is unchanged. Decodes stop early on a
+     repetition loop (periodic suffix or repeated n-gram/token window) and
+     a budget-exhausted decode without EOS is rejected rather than spliced
+     as a truncated prefix.
    - BPE decode via `tokenizers` (`tokenizer.json`), bos `<s>`, eos `</s>`.
 4. **Wrap + splice**: display vs inline chosen by
    `height > 1.6 × line_height ∥ width > formula_inline_max_width_pts`;
@@ -515,7 +534,15 @@ list in `pyproject.toml` does not enable it for local source builds.
      while suppressing their layout regions (P2 option A).
    - math labels → crop → TexTeller → `$$…$$`.
    - `figure`/`image` → crop saved to work_dir, `![](name.png)` link.
-   - else → text layer first, `ocr_lines` fallback; `title` → `## heading`.
+   - else → text layer first, page-level OCR fallback: PP-OCR detection +
+     recognition run once on the full rendered page (lazily, on the first
+     scanned region), and recognized lines are assigned to regions/table
+     crops by geometry and claimed once (overlapping layout regions no
+     longer duplicate or re-OCR text); `title` → `## heading`.
+   - `OnnxEngine::ocr_lines` keeps a bounded content-hash LRU cache
+     (`ocr_cache_max_entries` / `ocr_cache_max_bytes`, keyed by image
+     content + OCR language/model paths) and clears it when OCR model
+     paths change or the engine closes.
 4. **Seam repair**: glyphs owned by no region are clustered into lines and
    re-assigned to the nearest region whose padded box contains them;
    only truly homeless lines fall through to a trailing block.
@@ -613,7 +640,7 @@ error. Set `ORT_DYLIB_PATH` explicitly in CI/dev (e.g. the venv's
 
 Three layers:
 
-1. **Unit tests** (`#[cfg(test)]` modules, 263 lib tests, 2 ignored): pure logic —
+1. **Unit tests** (`#[cfg(test)]` modules, 272 lib tests, 2 ignored): pure logic —
    tables parsing, splice/ws_replace, math-font/unicode classifiers,
    TexTeller preprocessing shape/range, white-border trim, LetterBox,
    IoU/NMS, config serde round-trip, Excel renderers (GFM/CSV/JSON schema),
@@ -628,8 +655,9 @@ Three layers:
    paths, PDF fast paths incl. the ~2 min full-paper AUTO run), plus the
    0.11 suites `test_source` (10), `test_convert_document` (5), `test_cli`
    (4), `test_jats` (4), `test_phases` (3), `test_pipeline_sources` (2)
-   and `test_potatr` (1). `test_golden_models` pins Auto/Surgical output
-   (opt-in with `--ignored`).
+   and `test_potatr` (1); 0.12 adds OCR cache/provider tests inside the lib
+   suite. `test_golden_models` pins Auto/Surgical output (opt-in with
+   `--ignored`; `BOBINE_GOLDEN_FIXTURES=a,b` restricts a run/update).
 3. **Python bindings** (`python/tests/`, standard-library `unittest`, no
    pytest, no models): a fresh interpreter keeps `onnxruntime` out of
    `sys.modules` and still finds the library; the device/precision words,
@@ -639,8 +667,8 @@ Three layers:
    model-free conversion through `python -m bobine.serve`; that
    `__init__.pyi` still describes the real object; and the site
    badge/pyproject version guard and that the release matrix still covers
-   every Python bobine claims to support (86 tests, 1 skipped). CI runs it in
-   the linux wheel job.
+   every Python bobine claims to support (87 tests, 2 skipped here). CI runs it
+   in the linux wheel job.
 
    Run: `maturin develop` + `python -m unittest discover -s python/tests`.
 

@@ -180,6 +180,8 @@ impl PyConverterConfig {
         emit_provenance_comments = false,
         max_formula_attachment_bytes = 1048576usize,
         document_timeout_secs = None,
+        ocr_cache_max_entries = 32usize,
+        ocr_cache_max_bytes = 8388608usize,
     ))]
     #[allow(clippy::too_many_arguments)] // Flat Python constructor mirrors ConverterConfig's fields.
     fn new(
@@ -238,6 +240,8 @@ impl PyConverterConfig {
         emit_provenance_comments: bool,
         max_formula_attachment_bytes: usize,
         document_timeout_secs: Option<f64>,
+        ocr_cache_max_entries: usize,
+        ocr_cache_max_bytes: usize,
     ) -> PyResult<Self> {
         // Execution-provider selection is resolved at runtime against the
         // loaded ONNX Runtime library (ORT_DYLIB_PATH). Requesting an
@@ -283,6 +287,8 @@ impl PyConverterConfig {
                 potatr_edge_threshold,
                 potatr_suppress_iou,
                 potatr_min_text_fill,
+                ocr_cache_max_entries,
+                ocr_cache_max_bytes,
             },
             providers: ProviderOpts {
                 ort_providers,
@@ -451,6 +457,14 @@ impl PyConverterConfig {
     #[getter]
     fn potatr_min_text_fill(&self) -> f32 {
         self.inner.models.potatr_min_text_fill
+    }
+    #[getter]
+    fn ocr_cache_max_entries(&self) -> usize {
+        self.inner.models.ocr_cache_max_entries
+    }
+    #[getter]
+    fn ocr_cache_max_bytes(&self) -> usize {
+        self.inner.models.ocr_cache_max_bytes
     }
     #[getter]
     fn sanitize_ocr(&self) -> bool {

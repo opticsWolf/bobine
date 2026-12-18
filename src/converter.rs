@@ -2,7 +2,7 @@
 //
 // Matches Python `bobine/converter.py` line-for-line where possible.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use base64::Engine as _;
 use image::DynamicImage;
@@ -21,6 +21,7 @@ use crate::math_source::{EmbeddedFile, MathOrigin, MathSourceReport, MathSpan};
 use crate::pdf_source::{PdfDocumentSource, PdfSource, SourceChar};
 use crate::progress::{Phase, PhaseEvent};
 use crate::rapid_layout::LayoutRegion;
+use crate::rapid_ocr::OcrLine;
 use crate::render_gate::{
     GateAction, RenderGateStats, gate_tokens, render_gate_decision, version_in_scope, word_jaccard,
 };
@@ -281,7 +282,7 @@ fn assign_glyph_owners(
 // The per-region arms (`caption/figure/text/table/math_block`) all read the
 // same page-level inputs. Bundling the immutable ones here drops the
 // 10–14 parameter lists to 2–4; the mutable handles (`engine`, `pdf`,
-// `page_math_boxes`, `ocr_claimed`, `blocks`) stay explicit parameters so
+// `page_math_boxes`, `page_ocr`, `blocks`) stay explicit parameters so
 // the borrow checker — and the reader — can see the mutation surface.
 // ---------------------------------------------------------------------------
 struct RegionCtx<'a> {
@@ -297,6 +298,16 @@ struct RegionCtx<'a> {
     assets: &'a [EmbeddedAsset],
     median_char_h: f32,
     line_height: f32,
+}
+
+/// Layout region rectangle (render pixels) → PDF points.
+fn layout_region_rect_pts(region: &LayoutRegion, scale: f32) -> Rect {
+    Rect::new(
+        region.x0 / scale,
+        region.y0 / scale,
+        (region.x1 - region.x0) / scale,
+        (region.y1 - region.y0) / scale,
+    )
 }
 
 /// Caption/footnote pre-route (extracted from the dispatch loop).
@@ -419,18 +430,102 @@ fn figure_block(ctx: &RegionCtx<'_>, bbox: Rect, block_no: usize) -> Option<Stri
     None
 }
 
+/// Page-level OCR state: detection + recognition run once on the full
+/// rendered page on first need; lines are then assigned to regions/table
+/// crops by geometry, each claimed at most once.
+#[derive(Default)]
+struct PageOcr {
+    lines: Option<Vec<OcrLine>>,
+    claimed: Vec<bool>,
+}
+
+impl PageOcr {
+    /// Lazily run OCR on the full page image (once per page).
+    fn ensure_lines(&mut self, img: &DynamicImage, engine: &mut OnnxEngine, page_index: usize) {
+        if self.lines.is_some() {
+            return;
+        }
+        match engine.ocr_lines(img) {
+            Ok(lines) => {
+                self.claimed = vec![false; lines.len()];
+                self.lines = Some(lines);
+            }
+            Err(e) => {
+                warn!("page {}: page OCR failed ({e})", page_index + 1);
+                self.claimed.clear();
+                self.lines = Some(Vec::new());
+            }
+        }
+    }
+
+    /// OCR lines whose boxes belong to `region` (render-pixel coordinates),
+    /// in page reading order, marking them claimed.
+    fn take_lines_for_region(&mut self, region: &LayoutRegion) -> Vec<OcrLine> {
+        let Some(lines) = self.lines.as_ref() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for (i, line) in lines.iter().enumerate() {
+            if !self.claimed[i] && ocr_line_belongs_to_region(line, region) {
+                self.claimed[i] = true;
+                out.push(line.clone());
+            }
+        }
+        out
+    }
+}
+
+/// Axis-aligned bounding box of a detected OCR line.
+fn ocr_line_bbox(line: &OcrLine) -> (f32, f32, f32, f32) {
+    let x0 = line
+        .box_points
+        .iter()
+        .map(|p| p[0])
+        .fold(f32::MAX, f32::min);
+    let y0 = line
+        .box_points
+        .iter()
+        .map(|p| p[1])
+        .fold(f32::MAX, f32::min);
+    let x1 = line
+        .box_points
+        .iter()
+        .map(|p| p[0])
+        .fold(f32::NEG_INFINITY, f32::max);
+    let y1 = line
+        .box_points
+        .iter()
+        .map(|p| p[1])
+        .fold(f32::NEG_INFINITY, f32::max);
+    (x0, y0, x1, y1)
+}
+
+/// A line belongs to a layout region when at least half its bbox overlaps
+/// the region or its center falls inside it.
+fn ocr_line_belongs_to_region(line: &OcrLine, region: &LayoutRegion) -> bool {
+    let (x0, y0, x1, y1) = ocr_line_bbox(line);
+    let area = ((x1 - x0) * (y1 - y0)).max(1e-6);
+    let ix0 = x0.max(region.x0);
+    let iy0 = y0.max(region.y0);
+    let ix1 = x1.min(region.x1);
+    let iy1 = y1.min(region.y1);
+    if ix1 > ix0 && iy1 > iy0 && ((ix1 - ix0) * (iy1 - iy0)) / area >= 0.5 {
+        return true;
+    }
+    let cx = 0.5 * (x0 + x1);
+    let cy = 0.5 * (y0 + y1);
+    cx >= region.x0 && cx <= region.x1 && cy >= region.y0 && cy <= region.y1
+}
+
 /// Text arm (extracted from the dispatch loop): prefer the PDF text layer,
-/// fall back to OCR for scanned pages. Returns the block text (`Some`) or
-/// `None` when the region yields nothing. Terminal: no fall-through.
-///
-/// The OCR fallback runs at most once per area: regions whose base bbox is
-/// already >25% covered by a previous OCR claim are skipped (re-OCR per
-/// region used to emit every line once per overlapping layout box).
+/// fall back to page-level OCR for scanned pages. Returns the block text
+/// (`Some`) or `None` when the region yields nothing. Terminal: no
+/// fall-through.
 fn text_block(
     ctx: &RegionCtx<'_>,
     engine: &mut OnnxEngine,
     ri: usize,
-    ocr_claimed: &mut Vec<Rect>,
+    page_ocr: &mut PageOcr,
 ) -> Option<String> {
     let lines = &ctx.region_lines[ri];
     let region = &ctx.sorted[ri];
@@ -444,38 +539,20 @@ fn text_block(
         return Some(t);
     }
     // OCR fallback for scanned pages (no text layer → no glyph ownership).
-    let base = Rect::new(
-        region.x0,
-        region.y0,
-        region.x1 - region.x0,
-        region.y1 - region.y0,
-    );
-    let base_area = (base.width * base.height).max(1e-6);
-    let already = ocr_claimed.iter().any(|r| {
-        let iw = (r.x + r.width).min(base.x + base.width) - r.x.max(base.x);
-        let ih = (r.y + r.height).min(base.y + base.height) - r.y.max(base.y);
-        iw > 0.0 && ih > 0.0 && (iw * ih) / base_area > 0.25
-    });
-    if already {
-        return None;
-    }
-    if let Some(crop) = crop_image(ctx.img, base, ctx.dpi, 0.0)
-        && let Ok(lines) = engine.ocr_lines(&crop)
-    {
-        let t: String = lines
-            .into_iter()
-            .map(|l| l.text)
-            .filter(|t| !t.is_empty())
-            .collect::<Vec<_>>()
-            .join(" ");
-        if !t.trim().is_empty() {
-            ocr_claimed.push(base);
-            let mut t = t;
-            if lab.contains("title") {
-                t = format!("## {}", t);
-            }
-            return Some(t);
+    page_ocr.ensure_lines(ctx.img, engine, ctx.page_index);
+    let ocr_lines = page_ocr.take_lines_for_region(region);
+    let t: String = ocr_lines
+        .into_iter()
+        .map(|l| l.text)
+        .filter(|t| !t.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if !t.trim().is_empty() {
+        let mut t = t;
+        if lab.contains("title") {
+            t = format!("## {}", t);
         }
+        return Some(t);
     }
     None
 }
@@ -746,6 +823,7 @@ fn table_block(
     engine: &mut OnnxEngine,
     ri: usize,
     bbox: Rect,
+    page_ocr: &mut PageOcr,
 ) -> String {
     let lines = &ctx.region_lines[ri];
     let region_label = ctx.sorted[ri].label.as_str();
@@ -788,12 +866,23 @@ fn table_block(
             text
         };
     }
-    if let Some(crop) = crop_image(ctx.img, bbox, ctx.dpi, 0.0) {
-        // Scanned table: OCR the crop, then SLANet-plus structure.
-        if let Ok(Ok(Some(html))) = engine
-            .ocr_lines(&crop)
-            .map(|lines| engine.recognize_table(&crop, &lines))
-        {
+    if let Some((crop, left, top)) = crop_image_with_origin(ctx.img, bbox, ctx.dpi, 0.0) {
+        // Scanned table: reuse the page-level OCR lines assigned to this
+        // region, translated into crop-local pixel coordinates, then
+        // SLANet-plus structure.
+        page_ocr.ensure_lines(ctx.img, engine, ctx.page_index);
+        let lines: Vec<OcrLine> = page_ocr
+            .take_lines_for_region(&ctx.sorted[ri])
+            .into_iter()
+            .map(|mut line| {
+                for p in &mut line.box_points {
+                    p[0] -= left;
+                    p[1] -= top;
+                }
+                line
+            })
+            .collect();
+        if let Ok(Some(html)) = engine.recognize_table(&crop, &lines) {
             info!(
                 "page {}: table recognized ({}px crop)",
                 ctx.page_index + 1,
@@ -982,7 +1071,7 @@ fn math_blocks(
     if !plausible {
         return Ok(implausible_region_blocks(ctx, ri, w_px, h_px, page_px));
     }
-    if let Some(blocks) = whole_region_blocks(ctx, engine, ri, bbox, block_no, ocr_spans)? {
+    if let Some(blocks) = whole_region_blocks(ctx, engine, ri, bbox, ocr_spans)? {
         return Ok(blocks);
     }
     Ok(Vec::new())
@@ -1146,9 +1235,10 @@ fn display_math_member(rb: &Rect, line_height: f32, inline_max_width: f32) -> bo
     display && rb.height <= 3.0 * line_height
 }
 
-/// Crop, save, decode and sanitize one clustered formula strip. `None` when
-/// the crop is unusable, the decode is empty, sanitizing drops it, or the
-/// LaTeX is implausible (prose hallucinated from a garbage crop).
+/// Crop, decode and sanitize one clustered formula strip. `None` when the
+/// crop is unusable, the decode is empty, sanitizing drops it, the decoder
+/// aborted on a repetition loop, or the LaTeX is implausible (prose
+/// hallucinated from a garbage crop).
 fn recognize_cluster_latex(
     ctx: &RegionCtx<'_>,
     engine: &mut OnnxEngine,
@@ -1156,17 +1246,16 @@ fn recognize_cluster_latex(
     strip_no: usize,
 ) -> Result<Option<String>> {
     let t_rec = std::time::Instant::now();
-    let Some((p, budget)) = save_cluster_crop(ctx, cluster, strip_no) else {
+    let Some((crop, budget)) = crop_cluster(ctx, cluster, strip_no) else {
         return Ok(None);
     };
-    let Some(latex) = engine.recognize_formula_capped(&p, budget)? else {
+    let Some(latex) = engine.recognize_formula_image_capped(&crop, budget)? else {
         return Ok(None);
     };
     let Some(latex) = sanitize_ocr_latex(ctx.config, &latex) else {
         return Ok(None);
     };
     if std::env::var("BOB_DEBUG_HYBRID").is_ok() {
-        eprintln!("HYBRID-png {}", p.display());
         eprintln!(
             "HYBRID-ocr p{} {} chars in {:?}",
             ctx.page_index + 1,
@@ -1183,19 +1272,20 @@ fn recognize_cluster_latex(
     Ok(None)
 }
 
-/// Glyph-tight cluster crop - no padding, which would only bleed neighbouring
-/// text lines into the crop - saved under the page work dir, with the decode
-/// budget its area allows.
-fn save_cluster_crop(
+/// Glyph-tight cluster crop (no padding, which would only bleed neighbouring
+/// text lines into the crop) and the decode budget its area allows. Kept in
+/// memory so TexTeller does not reopen a just-written PNG.
+fn crop_cluster(
     ctx: &RegionCtx<'_>,
     cluster: &MathCluster,
     strip_no: usize,
-) -> Option<(PathBuf, usize)> {
+) -> Option<(DynamicImage, usize)> {
     let crop_res = crop_image(ctx.img, cluster.bounds, ctx.dpi, 0.0);
     if std::env::var("BOB_DEBUG_HYBRID").is_ok() {
         eprintln!(
-            "HYBRID-crop p{} w={:.0} h={:.0} (lh={:.1}) members={}",
+            "HYBRID-crop p{} strip={} w={:.0} h={:.0} (lh={:.1}) members={}",
             ctx.page_index + 1,
+            strip_no,
             cluster.bounds.width,
             cluster.bounds.height,
             ctx.line_height,
@@ -1206,20 +1296,17 @@ fn save_cluster_crop(
     if crop.width() < 4 || crop.height() < 4 {
         return None;
     }
-    let p = ctx
-        .work_dir
-        .join(format!("_reg_hf_{}_{}.png", ctx.page_index, strip_no));
-    if crop.save(&p).is_err() {
-        return None;
-    }
-    Some((p, crop_decode_budget(cluster.bounds)))
+    Some((crop, crop_decode_budget(cluster.bounds)))
 }
 
 /// Token budget proportional to crop area: a mis-cropped sliver cannot
 /// contain a large equation, and the cap turns runaway decodes (measured:
-/// 2600 chars / 28 s from a 153x30pt fragment) into fast failures.
+/// 2600 chars / 28 s from a 153x30pt fragment) into fast failures. The
+/// 48-192 range keeps legitimate display formulas intact while cutting the
+/// CPU cost of garbage Surgical clusters; decodes that exhaust their budget
+/// without EOS are rejected in the decoder rather than spliced truncated.
 fn crop_decode_budget(bounds: Rect) -> usize {
-    ((bounds.width * bounds.height) / 40.0).clamp(64.0, 512.0) as usize
+    ((bounds.width * bounds.height) / 80.0).clamp(48.0, 192.0) as usize
 }
 
 /// Implausibly large formula box: a full autoregressive decode of body text
@@ -1255,7 +1342,6 @@ fn whole_region_blocks(
     engine: &mut OnnxEngine,
     ri: usize,
     bbox: Rect,
-    block_no: usize,
     ocr_spans: &mut usize,
 ) -> Result<Option<Vec<String>>> {
     // Born-digital shortcut: if the text layer has content here but the
@@ -1267,10 +1353,10 @@ fn whole_region_blocks(
     if !text.trim().is_empty() {
         return Ok(Some(vec![text]));
     }
-    let Some((p, budget)) = save_region_crop(ctx, bbox, block_no) else {
+    let Some((crop, budget)) = crop_region(ctx, bbox) else {
         return Ok(None);
     };
-    let Some(latex) = engine.recognize_formula_capped(&p, budget)? else {
+    let Some(latex) = engine.recognize_formula_image_capped(&crop, budget)? else {
         return Ok(None);
     };
     let Some(latex) = sanitize_ocr_latex(ctx.config, &latex) else {
@@ -1280,18 +1366,14 @@ fn whole_region_blocks(
     Ok(Some(vec![format!("$$\n{}\n$$", latex)]))
 }
 
-/// Padded whole-region crop, saved under the page work dir, with the decode
-/// budget its area allows.
-fn save_region_crop(ctx: &RegionCtx<'_>, bbox: Rect, block_no: usize) -> Option<(PathBuf, usize)> {
+/// Padded whole-region crop kept in memory, with the decode budget its area
+/// allows.
+fn crop_region(ctx: &RegionCtx<'_>, bbox: Rect) -> Option<(DynamicImage, usize)> {
     let crop = crop_image(ctx.img, bbox, ctx.dpi, ctx.config.text.formula_pad_pts)?;
     if crop.width() < 4 || crop.height() < 4 {
         return None;
     }
-    let p = ctx.work_dir.join(format!("_reg_f_{}.png", block_no));
-    if crop.save(&p).is_err() {
-        return None;
-    }
-    Some((p, crop_decode_budget(bbox)))
+    Some((crop, crop_decode_budget(bbox)))
 }
 
 /// Convert a `pdf_oxide` rect to the IR's `[x0, y0, x1, y1]` PDF points.
@@ -3011,7 +3093,7 @@ impl HybridConverter {
         &mut self,
         pdf: &mut dyn PdfSource,
         index: usize,
-        work_dir: &Path,
+        _work_dir: &Path,
         structured: &[MathSpan],
         hooks: &ProgressHooks<'_>,
     ) -> Result<String> {
@@ -3033,7 +3115,7 @@ impl HybridConverter {
             return Ok(work.fast_md);
         }
         if !self.timed(Stage::SurgicalCrops, |s| {
-            s.surgical_crops(&mut *pdf, index, work_dir, &mut work)
+            s.surgical_crops(&mut *pdf, index, &mut work)
         })? {
             return Ok(work.fast_md);
         }
@@ -3096,8 +3178,8 @@ impl HybridConverter {
         self.suppress_structured_ocr_boxes(&mut work.boxes, structured);
     }
 
-    /// [`Stage::SurgicalCrops`]: render the page, cluster the boxes and write
-    /// one crop per cluster.
+    /// [`Stage::SurgicalCrops`]: render the page, cluster the boxes and crop
+    /// one in-memory image per cluster.
     ///
     /// `Ok(false)` is the "nothing croppable" exit: the caller keeps the fast
     /// text and no model ran.
@@ -3105,7 +3187,6 @@ impl HybridConverter {
         &mut self,
         pdf: &mut dyn PdfSource,
         index: usize,
-        work_dir: &Path,
         work: &mut SurgicalWork,
     ) -> Result<bool> {
         let dpi = work.dpi;
@@ -3123,24 +3204,23 @@ impl HybridConverter {
         flip_chars_topdown(&mut chars, page_h);
         work.clusters = cluster_math_boxes(&work.boxes, &chars, work.line_height);
 
-        // Crop + OCR each cluster
+        // Glyph-tight crop (no padding): text-layer math boxes already hug
+        // the formula; the old 4 pt pad bled surrounding prose into the
+        // crop and fed garbage to TexTeller.
         for (j, cluster) in work.clusters.iter().enumerate() {
-            if let Some(crop) =
-                crop_image(&img, cluster.bounds, dpi, self.config.text.formula_pad_pts)
+            if let Some(crop) = crop_image(&img, cluster.bounds, dpi, 0.0)
                 && crop.width() >= 4
                 && crop.height() >= 4
             {
-                let p = work_dir.join(format!("_formula_p{}_{}.png", index, j));
-                if crop.save(&p).is_ok() {
-                    work.crops.push((j, p));
-                }
+                work.crops.push((j, crop));
             }
         }
         Ok(!work.crops.is_empty())
     }
 
-    /// [`Stage::SurgicalRecognize`]: one TexTeller decode per crop, and the
-    /// needle/replacement pairs that carry the result into the text layer.
+    /// [`Stage::SurgicalRecognize`]: one budgeted TexTeller decode per crop,
+    /// and the needle/replacement pairs that carry the result into the text
+    /// layer. Implausible decodes are dropped instead of spliced.
     fn surgical_recognize(
         &mut self,
         pdf: &mut dyn PdfSource,
@@ -3157,14 +3237,18 @@ impl HybridConverter {
 
         let mut replacements: Vec<(String, String)> = Vec::new();
         self.begin_models_phase(hooks);
-        for (j, crop_path) in &work.crops {
-            let latex = self.engine.recognize_formula(crop_path);
+        for (j, crop) in &work.crops {
+            let cluster = &work.clusters[*j];
+            let budget = crop_decode_budget(cluster.bounds);
+            let latex = self.engine.recognize_formula_image_capped(crop, budget);
             self.finish_models_phase(hooks, latex.is_ok());
             if let Some(latex) = latex? {
                 let Some(latex) = sanitize_ocr_latex(&self.config, &latex) else {
                     continue;
                 };
-                let cluster = &work.clusters[*j];
+                if !plausible_display_latex(&latex) {
+                    continue;
+                }
                 let display = cluster.bounds.height > 1.6 * work.line_height
                     || cluster.bounds.width > self.config.text.formula_inline_max_width_pts as f32;
                 let wrapped = if display {
@@ -4310,17 +4394,35 @@ fn dedup_figure_regions(
     kept
 }
 
-fn crop_image(img: &DynamicImage, bbox: Rect, dpi: u32, pad_pts: f64) -> Option<DynamicImage> {
+fn crop_bounds_px(bbox: Rect, dpi: u32, pad_pts: f64) -> Option<(u32, u32, u32, u32)> {
     let s = dpi as f32 / 72.0;
     let pad = pad_pts as f32;
     let left = ((bbox.x - pad) * s).max(0.0) as u32;
     let right = ((bbox.x + bbox.width + pad) * s) as u32;
     let top = ((bbox.y - pad) * s).max(0.0) as u32;
     let bottom = ((bbox.y + bbox.height + pad) * s) as u32;
-    if right <= left || bottom <= top {
-        return None;
-    }
+    (right > left && bottom > top).then_some((left, top, right, bottom))
+}
+
+fn crop_image(img: &DynamicImage, bbox: Rect, dpi: u32, pad_pts: f64) -> Option<DynamicImage> {
+    let (left, top, right, bottom) = crop_bounds_px(bbox, dpi, pad_pts)?;
     Some(img.crop_imm(left, top, right - left, bottom - top))
+}
+
+/// Like [`crop_image`], plus the crop's origin in page pixels (for translating
+/// page-level OCR coordinates into the crop's coordinate space).
+fn crop_image_with_origin(
+    img: &DynamicImage,
+    bbox: Rect,
+    dpi: u32,
+    pad_pts: f64,
+) -> Option<(DynamicImage, f32, f32)> {
+    let (left, top, right, bottom) = crop_bounds_px(bbox, dpi, pad_pts)?;
+    Some((
+        img.crop_imm(left, top, right - left, bottom - top),
+        left as f32,
+        top as f32,
+    ))
 }
 
 // ======================================================================
@@ -4765,7 +4867,7 @@ impl HybridConverter {
             median_char_h: 0.0,
             blocks: Vec::new(),
             pending_nodes: Vec::new(),
-            ocr_claimed: Vec::new(),
+            ocr: PageOcr::default(),
             dbg_blocks: false,
         }))
     }
@@ -4983,12 +5085,7 @@ impl HybridConverter {
                 );
             }
             // Convert layout coords (render pixels) → PDF points
-            let bbox = Rect::new(
-                region.x0 / page.scale,
-                region.y0 / page.scale,
-                (region.x1 - region.x0) / page.scale,
-                (region.y1 - region.y0) / page.scale,
-            );
+            let bbox = layout_region_rect_pts(region, page.scale);
             // POTATR-suppressed regions: emit anchored table markdown
             // instead (option A — POTATR wins its claim set), else skip.
             if potatr.suppressed[ri] {
@@ -5023,7 +5120,7 @@ impl HybridConverter {
             }
 
             if lab.contains("table") {
-                let md = table_block(&ctx, pdf, &mut self.engine, ri, bbox);
+                let md = table_block(&ctx, pdf, &mut self.engine, ri, bbox, &mut page.ocr);
                 let item = Item::Table {
                     markdown: md.clone(),
                 };
@@ -5057,7 +5154,7 @@ impl HybridConverter {
                         Some(bbox_from_rect(bbox)),
                     );
                 }
-            } else if let Some(t) = text_block(&ctx, &mut self.engine, ri, &mut page.ocr_claimed) {
+            } else if let Some(t) = text_block(&ctx, &mut self.engine, ri, &mut page.ocr) {
                 let item = Item::Text {
                     markdown: t.clone(),
                 };
@@ -5159,8 +5256,8 @@ struct PageWork {
     blocks: Vec<String>,
     /// Typed nodes corresponding one-to-one with `blocks`.
     pending_nodes: Vec<NodeDraft>,
-    /// Areas already OCR'd by an earlier region's scanned-page fallback.
-    ocr_claimed: Vec<Rect>,
+    /// Page-level OCR cache (detections + recognized lines) for this page.
+    ocr: PageOcr,
     /// `BOB_DEBUG_BLOCKS` for this page, read once by the dispatch stage.
     dbg_blocks: bool,
 }
@@ -5183,7 +5280,8 @@ struct SurgicalWork {
     dpi: u32,
     line_height: f32,
     clusters: Vec<MathCluster>,
-    crops: Vec<(usize, PathBuf)>,
+    /// `(cluster index, in-memory crop)` — no PNG round-trip before decode.
+    crops: Vec<(usize, DynamicImage)>,
 }
 
 // ======================================================================
@@ -5223,6 +5321,7 @@ mod tests {
     use super::*;
     use crate::config::RoutingOpts;
     use crate::pdf_source::fake::{FakePage, FakePdf};
+    use std::path::PathBuf;
 
     fn temp_dir(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("bobine_conv_{}", name));
@@ -6854,11 +6953,89 @@ Second paragraph text."
     }
 
     #[test]
+    fn page_ocr_assigns_overlapping_regions_without_duplicates() {
+        let line = |text: &str, x: f32, y: f32, w: f32, h: f32| OcrLine {
+            box_points: [[x, y], [x + w, y], [x + w, y + h], [x, y + h]],
+            text: text.to_string(),
+            confidence: 0.9,
+        };
+        let mut page = PageOcr {
+            lines: Some(vec![
+                line("first", 10.0, 10.0, 100.0, 20.0),
+                line("second", 10.0, 40.0, 100.0, 20.0),
+                line("third", 10.0, 60.0, 100.0, 20.0),
+            ]),
+            claimed: vec![false; 3],
+        };
+        let upper = LayoutRegion {
+            x0: 0.0,
+            y0: 0.0,
+            x1: 200.0,
+            y1: 55.0,
+            label: "text".into(),
+            confidence: 0.9,
+        };
+        let lower_overlapping = LayoutRegion {
+            x0: 0.0,
+            y0: 30.0,
+            x1: 200.0,
+            y1: 100.0,
+            label: "text".into(),
+            confidence: 0.9,
+        };
+        let first: Vec<String> = page
+            .take_lines_for_region(&upper)
+            .into_iter()
+            .map(|l| l.text)
+            .collect();
+        let second: Vec<String> = page
+            .take_lines_for_region(&lower_overlapping)
+            .into_iter()
+            .map(|l| l.text)
+            .collect();
+        assert_eq!(first, ["first", "second"]);
+        assert_eq!(second, ["third"]);
+        // Nothing left for a repeat of the same region.
+        assert!(page.take_lines_for_region(&upper).is_empty());
+    }
+
+    #[test]
+    fn crop_image_with_origin_reports_page_origin_in_pixels() {
+        let img = DynamicImage::new_rgb8(200, 200);
+        // 144 dpi = 2 px/pt; rect starts at (10, 20) pt.
+        let (crop, left, top) =
+            crop_image_with_origin(&img, Rect::new(10.0, 20.0, 30.0, 40.0), 144, 0.0).unwrap();
+        assert_eq!((left, top), (20.0, 40.0));
+        assert_eq!((crop.width(), crop.height()), (60, 80));
+    }
+
+    #[test]
+    fn layout_region_rect_converts_render_pixels_to_points() {
+        // Regression for scanned-page OCR clipping: layout coords are render
+        // pixels (300 dpi = 4.1667 px/pt) and must be divided by scale before
+        // `crop_image` multiplies them back.
+        let region = LayoutRegion {
+            x0: 257.1,
+            y0: 424.3,
+            x1: 2342.9,
+            y1: 1757.3,
+            label: "text".into(),
+            confidence: 0.9,
+        };
+        let scale = 300.0 / 72.0;
+        let rect = layout_region_rect_pts(&region, scale);
+        assert!((rect.x - 61.704).abs() < 0.01, "x={}", rect.x);
+        assert!((rect.y - 101.832).abs() < 0.01, "y={}", rect.y);
+        assert!((rect.width - 500.592).abs() < 0.01, "w={}", rect.width);
+        assert!((rect.height - 319.92).abs() < 0.01, "h={}", rect.height);
+    }
+
+    #[test]
     fn crop_decode_budget_scales_with_area_and_clamps() {
-        assert_eq!(crop_decode_budget(Rect::new(0.0, 0.0, 0.0, 0.0)), 64);
-        assert_eq!(crop_decode_budget(Rect::new(0.0, 0.0, 200.0, 100.0)), 500);
-        // 153 x 30 pt fragment: 4590 px^2 / 40 = 114.75 -> 114.
-        assert_eq!(crop_decode_budget(Rect::new(0.0, 0.0, 153.0, 30.0)), 114);
-        assert_eq!(crop_decode_budget(Rect::new(0.0, 0.0, 400.0, 400.0)), 512);
+        assert_eq!(crop_decode_budget(Rect::new(0.0, 0.0, 0.0, 0.0)), 48);
+        assert_eq!(crop_decode_budget(Rect::new(0.0, 0.0, 200.0, 100.0)), 192);
+        // 153 x 30 pt fragment: 4590 px^2 / 80 = 57.375 -> 57.
+        assert_eq!(crop_decode_budget(Rect::new(0.0, 0.0, 153.0, 30.0)), 57);
+        assert_eq!(crop_decode_budget(Rect::new(0.0, 0.0, 400.0, 400.0)), 192);
     }
 }

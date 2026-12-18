@@ -5,6 +5,10 @@ Python bindings; the Python package imports with **zero ML dependencies**
 (no torch, no optimum, no opencv) and degrades gracefully when optional
 models are missing.
 
+> Current release: **0.12.0** (model-path performance and OCR correctness).
+> 0.12 is additive: existing config wire formats and public APIs stay
+> compatible.
+
 > Template: `legacy/docs/quickref.md` (pure-Python bobine v0.2.0).
 
 ## Install
@@ -331,6 +335,20 @@ onto the older `model_precision` / `model_quantization` fields and wins
 when set; setting both is refused at construction. `q8` is refused by
 name: bobine has no q8 artifact, `int8` is the compact pair.
 
+Provider lists accept `cuda`, `tensorrt`/`trt`, `rocm`, `directml`,
+`openvino`, `coreml`, and `cpu` in either friendly or `*ExecutionProvider`
+form. Only CUDA has measured defaults; the other accelerators stay opt-in,
+and requesting one the loaded ONNX Runtime library cannot register logs a
+warning and falls back to CPU. Rust callers can inspect the loaded runtime
+with `bobine::runtime::execution_providers()` (canonical lower-case names,
+including `cpu`). TensorRT is mapped directly by bobine (embroider 0.17
+does not map it yet); engine-cache options are not enabled by default, so
+measure engine build time before adopting it for the encoder/decoder.
+TexTeller provider splits are explicit per slot: for example
+`encoder_ort_providers=["cuda","cpu"]` with
+`decoder_ort_providers=["CPUExecutionProvider"]` keeps the compute-bound
+ViT on the GPU and the latency-bound autoregressive decoder on CPU.
+
 `HybridConverter.describe()` reports the decision per pass, before and
 after the models load:
 
@@ -390,6 +408,8 @@ import json; data = json.loads(doc.json)  # typed values, formulas kept
 | `potatr_edge_threshold` | `0.5` | Edge-link threshold for structure refinement |
 | `potatr_suppress_iou` | `0.5` | IoU at which a POTATR claim suppresses an overlapping layout region |
 | `potatr_min_text_fill` | `0.2` | Min fraction of claimed cells carrying text (textless claims fall back to region arms) |
+| `ocr_cache_max_entries` | `32` | Max OCR results retained in the converter's bounded content-hash LRU cache (`0` disables) |
+| `ocr_cache_max_bytes` | `8388608` | Approximate byte ceiling for the OCR cache (8 MiB) |
 | `device` | `"auto"` | Where every pass runs: `auto` (each slot's measured policy), `cpu`, or `cuda`. `cuda` overrides the table slots' measured CPU pin |
 | `precision` | `"auto"` | Weight precision: `auto`, `fp32`, `fp16`, `int8`. Maps onto `model_precision`/`model_quantization` and **is authoritative when set**; `q8` is refused by name (no such artifact) |
 | `document_timeout_secs` | `None` | Wall-clock budget for one PDF run in seconds (`None` = no limit; Rust `RuntimeOpts::with_document_timeout_secs`). Stops at the next page boundary like a `should_continue` cancellation and reports `partial_success` with a `timeout` issue; between pages only, and non-PDF input is never interrupted. `0`, negatives, `nan`, `inf` are refused |
@@ -413,7 +433,7 @@ import json; data = json.loads(doc.json)  # typed values, formulas kept
 | `formula_layout_fallback` | `False` | Layout `equation` regions when text layer has no math fonts |
 | `math_char_threshold` | `30` | Auto: math chars before flagging a page |
 | `scanned_text_threshold` | `50` | Auto: max chars for scanned-page detection |
-| `ocr_lang` | `"en"` | CTC charset fallback when the rec model lacks metadata |
+| `ocr_lang` | `"en"` | CTC charset fallback when the rec model lacks metadata; part of the OCR cache key |
 | `sanitize_ocr` | `True` | Post-OCR LaTeX repair (fence fixup, `\left`/`\right` balance, script split); set `False` to get raw OCR text |
 | `render_gate_enabled` | `True` | Render-health gate master switch (Option C; active only while built against pdf_oxide < 0.3.79, upstream #3098) |
 | `render_gate_min_layer_words` | `30` | Min text-layer words for the gate to judge a page (below = scanned/thin, gate passes) |
@@ -471,6 +491,31 @@ doc.n_tables    # <table-wrap> grids
 Errors are `RuntimeError` with stable prefixes: `JATS error: XML parse: …`
 (malformed XML), `JATS error: not a JATS article` (root isn't `<article>`).
 Output dollars are guaranteed balanced (conversion fails otherwise).
+
+## Performance and OCR (0.12.0)
+
+- **Surgical / TexTeller.** Formula decodes use an area-scaled budget
+  (48–192 tokens), reject repetition loops early, require an EOS or stay
+  within budget, apply `plausible_display_latex` before splicing, and feed
+  in-memory crops to TexTeller (no `_formula_*` PNG round-trip). Decoder KV
+  caches chain `present.*` `DynValue` handles directly; greedy output is
+  unchanged.
+- **Page-level OCR.** Scanned pages run PP-OCR detection + width-bucketed
+  recognition once per rendered page, then assign lines to regions/tables by
+  geometry and claim each line once. OCR reading order groups same-row lines
+  by y-center before x; line starts are no longer clipped.
+- **OCR cache.** `ocr_cache_max_entries` (32) and `ocr_cache_max_bytes`
+  (8 MiB) bound an LRU cache keyed by image content hash + OCR language/model
+  paths; `ocr_cache_max_entries=0` disables it. Cache clears on `close()` or
+  OCR model-path changes.
+- **Provider fallback.** `tensorrt`/`trt` joins `cuda`, `rocm`, `directml`,
+  `openvino`, `coreml` and `cpu`; unavailable EPs warn and fall back to CPU.
+  `bobine::runtime::execution_providers()` reports what the loaded runtime
+  supports.
+- **Measured (CPU, ORT 1.28.1, `2608.05540`):** Surgical ~203 s (baseline
+  994 s), Auto ~199 s (baseline 385 s); `formula_sample.png` fp32 minimum
+  0.94 s with identical output; `scanned_page` Auto + Surgical goldens match
+  in 8.6 s total.
 
 ## OCR sanitizer (v0.6.1)
 
@@ -621,9 +666,9 @@ probe, and — since 0.9 — the one runtime locator and CUDA-DLL preparation
 ## Testing
 
 ```bash
-cargo test                 # 263 lib (2 ignored; ORT_DYLIB_PATH required) + integration suites
+cargo test                 # 272 lib (2 ignored; ORT_DYLIB_PATH required) + integration suites
 ORT_DYLIB_PATH=... cargo test --test test_converter   # incl. full-paper AUTO run
-maturin develop && python -m unittest discover -s python/tests   # 86 bindings tests (stdlib, no pytest)
+maturin develop && python -m unittest discover -s python/tests   # 87 bindings tests (stdlib, no pytest)
 ```
 
 The bindings tests cover what only an interpreter can show: a fresh
