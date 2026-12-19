@@ -39,8 +39,8 @@ mod py_bindings;
 
 pub use config::{
     ConverterConfig, FormulaBackend, ImageMode, MathOpts, ModelOpts, ModelPrecision,
-    ModelQuantization, ProviderOpts, RenderHealthOpts, RenderOpts, RoutingMode, RoutingOpts,
-    TableBackend, TextOpts,
+    ModelQuantization, OcrModelTier, ProviderOpts, RenderHealthOpts, RenderOpts, RoutingMode,
+    RoutingOpts, TableBackend, TextOpts,
 };
 pub use converter::{HybridConverter, ProgressHooks};
 pub use engine::OnnxEngine;

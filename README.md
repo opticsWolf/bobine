@@ -17,7 +17,7 @@
 - [Installation](#installation) · [Runtime: ONNX Runtime](#runtime-onnx-runtime)
 - [Quick start](#quick-start-python) (Python · Rust)
 - [Routing modes](#routing-modes)
-- [Performance](#performance) (CPU vs CUDA vs quantization) · [0.12 model-path performance](#012-model-path-performance)
+- [Performance](#performance) (CPU vs CUDA vs quantization) · [0.13 OCR model](#013-ocr-model) · [0.12 model-path performance](#012-model-path-performance)
 - [Formula OCR](#formula-ocr) · [OCR batching](#ocr-batching)
 - [Office documents](#office-documents) · [Output contract](#output-contract)
 - [Format detection](#format-detection)
@@ -29,7 +29,7 @@
 
 Runs on a single `onnxruntime` shared library with no CUDA-version
 coupling: `pdf_oxide` for fast native PDF text extraction, ONNX models
-(TexTeller formula OCR, PP-DocLayout_plus-L layout analysis, PP-OCRv5
+(TexTeller formula OCR, PP-DocLayout_plus-L layout analysis, PP-OCRv6
 det+rec) for the heavy passes.
 
 **No torch, no optimum, no opencv** — not even on the Python side.
@@ -150,10 +150,10 @@ md = conv.convert("notes.txt", work_dir="/tmp/out")
 | `Always`  | Every page through the full ONNX layout + OCR pipeline; on born-digital pages, formula regions are refined against text-layer math boxes (v0.4.8) and output matches `Surgical`. | TexTeller + layout + OCR (table lazy) |
 
 RapidLayout and RapidOCR weights also auto-download from HuggingFace on
-first use (PP-DocLayout_plus-L ~130 MB, PP-OCRv5 mobile det+rec+dict
-~22 MB); explicit local paths can override them. Missing/broken heavy
-models degrade gracefully to the fast path per page — a conversion
-never fails because of them.
+first use (PP-DocLayout_plus-L ~130 MB, PP-OCRv6 small det+rec+dict
+~31 MB; medium tier ~139 MB opt-in via `ocr_model_tier`); explicit local
+paths can override them. Missing/broken heavy models degrade gracefully to
+the fast path per page — a conversion never fails because of them.
 
 Converter models live in the standard HuggingFace hub cache (0.6.0+):
 `cache_dir` is the hub-cache root — an override of the env-resolved
@@ -281,7 +281,7 @@ repro commands in
 | Workload | CPU | CUDA (RTX 3090) | Routing |
 |---|---|---|---|
 | Layout (PP-DocLayout_plus-L, 1024²) | 320 ms | **44.6 ms (~7.2×)** | CUDA auto-enabled |
-| OCR det+rec (PP-OCRv5, 1024²) | 143 ms | **38.0 ms (~3.8×)** | CUDA auto-enabled |
+| OCR det+rec (PP-OCRv5 baseline, 1024²) | 143 ms | **38.0 ms (~3.8×)** | CUDA auto-enabled |
 | OCR 47-line page (batched) | 0.79 s | **0.32 s (6.3× vs per-line)** | CUDA + chunked rec |
 | Table (SLANet-plus, 700×400) | **28.8 ms** | 49 ms (0.6× — slower) | Pinned to CPU |
 | Table (SLANet-plus, 1024²) | **133 ms** | 893 ms (0.15× — much slower) | Pinned to CPU |
@@ -300,6 +300,33 @@ Takeaways:
   faster, and 29/30 exact parity with fp32. int8 + CUDA is 1.8× slower
   (dequant/memcpy overhead) and warned against.
 - **Batching is provider-gated**: chunked rec is 6.3× faster on CUDA but was measured 4.8× *slower* on CPU — CPU sessions keep the exact single-line path (byte-identical tensors).
+- The OCR rows above are the 0.12 PP-OCRv5 mobile baseline. The 0.13 default
+  is PP-OCRv6 small (medium opt-in via `ocr_model_tier`); see
+  [docs/plan_0.13_ppocrv6.md](docs/plan_0.13_ppocrv6.md) for the model
+  inventory and verification notes.
+
+### 0.13 OCR model
+
+0.13.0 switches the default OCR stack to **PP-OCRv6 small** from the
+first-party mirror
+[`opticsWolf/rapidocr-ppocrv6-onnx`](https://huggingface.co/opticsWolf/rapidocr-ppocrv6-onnx)
+at pinned revision `e6d613f639d843527101f570972931704baf07ea`
+(byte-identical official PaddlePaddle ONNX files + extracted dictionaries):
+
+- **small** (default): 7.7M params, ~31 MB, 18,708-char dictionary / 18,710
+  CTC classes. **medium** (opt-in): 34.5M params, ~139 MB, same dictionary,
+  selected with `ocr_model_tier=OcrModelTier.Medium` (Rust/Python). The mirror
+  also carries tiny's 6,904-char dictionary but tiny is not exposed as a tier.
+- BGR preprocessing, PP-OCRv6 DB thresholds (`0.2 / 0.45 / 1.4`, max 3000
+  candidates), and the CTC-only v6 inference output (`fetch_name_0`) are
+  handled by `rapid_ocr.rs`; local metadata-less models can use
+  `OnnxEngine::set_ocr_models_with_dict`.
+- Warm `scanned_page` Auto + Surgical goldens match in 8.96 s CPU (0.12 v5
+  pair: 8.60 s), with the v5 misread `× squared` fixed to `x squared`;
+  the `2608.05540` Auto golden also recovers the figure axis label
+  `-- 1st Order 10-6 10-2 Time step τ` (202 s cold CPU run).
+- Medium was smoke-tested end-to-end on `scanned_page`; the model mirror
+  includes all three official ONNX tiers for future use.
 
 ### 0.12 model-path performance
 
@@ -424,7 +451,9 @@ provider-gated batching, byte-identical tensors on CPU (v0.4.28, see
 Since 0.12.0, text/layout regions share one page-level detection +
 recognition pass instead of re-cropping per region, and `ocr_lines` results
 are cached in a bounded content-hash LRU (`ocr_cache_max_entries` /
-`ocr_cache_max_bytes`).
+`ocr_cache_max_bytes`). PP-OCRv6 (0.13) adds BGR preprocessing, v6 DB
+thresholds, the v6 18,710-class CTC charset, and the `small` default /
+`medium` opt-in tier selector.
 
 ## Office documents
 
@@ -542,7 +571,7 @@ for unreferenced figures. Office docs additionally stage pictures into
 ## Testing
 
 ```bash
-cargo test                # 272 lib tests (2 ignored; ORT_DYLIB_PATH required — no dylib = abort)
+cargo test                # 275 lib tests passed / 2 ignored (ORT_DYLIB_PATH required — no dylib = abort)
 cargo test --test test_office --test test_excel --test test_golden   # no models needed
 cargo test --features cli --test test_cli                           # CLI binary exports
 ORT_DYLIB_PATH=... cargo test --test test_converter                 # incl. full-paper AUTO run
@@ -561,7 +590,7 @@ maturin develop
 python -m unittest discover -s python/tests
 ```
 
-87 tests covering the runtime decision (a fresh interpreter keeps
+88 tests covering the runtime decision (a fresh interpreter keeps
 `onnxruntime` out of `sys.modules`), the device/precision vocabulary, the
 warm converter's reuse and release, the host's pool and routes, format
 detection and `convert_bytes`, `convert_document` outputs and phase hooks,

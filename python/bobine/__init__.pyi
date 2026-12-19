@@ -49,6 +49,11 @@ class ModelQuantization(Enum):
     Fp32 = "fp32"
     Int8 = "int8"
 
+class OcrModelTier(Enum):
+    '''PP-OCRv6 model tier. Small is the default; medium is opt-in.'''
+    Small = "small"
+    Medium = "medium"
+
 class ConverterConfig:
     '''Device and precision are the stack vocabulary (0.9), the same words
     embroider and okfgraph accept; `bobine.DEVICES` / `bobine.PRECISIONS`
@@ -132,6 +137,7 @@ class ConverterConfig:
         document_timeout_secs: float | None = None,
         ocr_cache_max_entries: int = 32,
         ocr_cache_max_bytes: int = 8388608,
+        ocr_model_tier: OcrModelTier = OcrModelTier.Small,
     ) -> None: ...
     @property
     def ort_providers(self) -> list[str]: ...
@@ -198,6 +204,8 @@ class ConverterConfig:
     def extract_images(self) -> bool: ...
     @property
     def ocr_lang(self) -> str: ...
+    @property
+    def ocr_model_tier(self) -> OcrModelTier: ...
     @property
     def routing_mode(self) -> RoutingMode: ...
     @property

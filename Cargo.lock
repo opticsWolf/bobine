@@ -389,7 +389,7 @@ dependencies = [
 
 [[package]]
 name = "bobine"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1138,9 +1138,9 @@ checksum = "9e5e8f6c15a24b9a3ee5efec809ccd006d3b30e8b3bb63c39af737c7f87daa1d"
 
 [[package]]
 name = "embroider"
-version = "0.17.0"
+version = "0.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ee2f97f3b6a53cf24288080814d29aeff74169d88764bdcd51843644098ec65b"
+checksum = "18acd9b6291d10380f04c92ffc2be252989cdc7e83f1227149249b394c1e8e8f"
 dependencies = [
  "anyhow",
  "hf-hub",

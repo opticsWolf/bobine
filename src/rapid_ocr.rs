@@ -1,7 +1,9 @@
 // RapidOCR — minimal text detection + recognition via PaddleOCR ONNX models.
 //
-// Models: ch_PP-OCRv4_det.onnx (DBNet) + ch_PP-OCRv4_server_rec.onnx (CRNN)
-// Preprocessing: resize to multiple-of-32, normalize (x/255 - 0.5)/0.5
+// Models: PP-OCRv6 det (DBNet) + rec (CTC; LR/CRNN case classification is
+// not needed at inference). PP-OCRv5 local overrides remain compatible.
+// Preprocessing: BGR, resize to multiple-of-32 (det) / height 48 (rec),
+// normalize ((x/255 - 0.5)/0.5 for rec, ImageNet mean/std for det)
 // Postprocessing: threshold the segmentation map, find contours, CTC decode
 
 use std::path::Path;
@@ -182,14 +184,18 @@ fn bilinear_sample(img: &image::RgbImage, x: f32, y: f32) -> image::Rgb<u8> {
 // ---------------------------------------------------------------------------
 
 const DET_LIMIT_SIDE_LEN: u32 = 960;
-const DET_MEAN: [f32; 3] = [0.485, 0.456, 0.406]; // ImageNet-style
+const DET_MEAN: [f32; 3] = [0.485, 0.456, 0.406]; // ImageNet-style (BGR order)
 const DET_STD: [f32; 3] = [0.229, 0.224, 0.225];
-const DET_THRESH: f32 = 0.3;
-const DET_BOX_THRESH: f32 = 0.5;
+/// PP-OCRv6 small/medium DBPostProcess defaults (tiny uses box_thresh 0.4;
+/// tiny is not an exposed tier yet).
+const DET_THRESH: f32 = 0.2;
+const DET_BOX_THRESH: f32 = 0.45;
 /// DB postprocess: min side of the mini-box before unclip.
 const DET_MIN_SIZE: f32 = 3.0;
-/// DB polygon offset ratio (RapidOCR default).
-const DET_UNCLIP_RATIO: f32 = 1.6;
+/// DB polygon offset ratio (PP-OCRv6 yml).
+const DET_UNCLIP_RATIO: f32 = 1.4;
+/// Upper bound on emitted detection boxes (PP-OCRv6 yml max_candidates).
+const DET_MAX_CANDIDATES: usize = 3000;
 /// Rotations below this angle are treated as axis-aligned when cropping.
 const CROP_ROTATION_TOLERANCE: f32 = 0.05; // ≈ 2.9°
 const REC_IMG_H: u32 = 48;
@@ -219,16 +225,17 @@ fn rec_input(crop: &DynamicImage) -> Option<Array3<f32>> {
             rgb.put_pixel(x, y, image::Rgb([p.0[0], p.0[1], p.0[2]]));
         }
     }
-    // Normalize: (x/255 - 0.5) / 0.5 (PP-OCRv4 rec spec: [-1, 1]).
+    // Normalize: (x/255 - 0.5) / 0.5 (PaddleOCR rec spec: [-1, 1]), BGR
+    // channel order per PP-OCRv6 `inference.yml` (`DecodeImage: BGR`).
     // A missing /0.5 halves the dynamic range and the rec model
     // degrades to near-gibberish (P-D benchmark finding).
     let mut arr = Array3::<f32>::zeros((REC_IMG_C as usize, new_h as usize, new_w as usize));
     for y in 0..new_h as usize {
         for x in 0..new_w as usize {
             let p = rgb.get_pixel(x as u32, y as u32);
-            arr[[0, y, x]] = (p.0[0] as f32 / 255.0 - 0.5) / 0.5;
+            arr[[0, y, x]] = (p.0[2] as f32 / 255.0 - 0.5) / 0.5;
             arr[[1, y, x]] = (p.0[1] as f32 / 255.0 - 0.5) / 0.5;
-            arr[[2, y, x]] = (p.0[2] as f32 / 255.0 - 0.5) / 0.5;
+            arr[[2, y, x]] = (p.0[0] as f32 / 255.0 - 0.5) / 0.5;
         }
     }
     Some(arr)
@@ -476,10 +483,11 @@ impl RapidOcr {
             .commit_from_file(rec_model)
             .map_err(|e| BobineError::Ort(e.to_string()))?;
 
-        // Charset: explicit dict file first (v5: the ONNX exports carry
-        // no charset metadata), then model metadata, then language
-        // fallback. The v5 dict (18,383 lines) aligns to 18,385 classes
-        // via the usual blank+space rule in `align_charset`.
+        // Charset: explicit dict file first (PP-OCRv6 ONNX exports carry no
+        // charset metadata; the mirror ships one character per line), then
+        // model metadata, then language fallback. Small/medium dicts have
+        // 18,708 lines and align to 18,710 classes via the blank+space rule
+        // in `align_charset`; tiny uses a separate 6,904-line dict.
         let characters: Vec<String> = dict_path
             .and_then(|p| std::fs::read_to_string(p).ok())
             .map(|c| c.lines().map(|s| s.to_string()).collect())
@@ -553,14 +561,14 @@ impl RapidOcr {
         let resized =
             image::imageops::resize(img, new_w, new_h, image::imageops::FilterType::Triangle);
 
-        // Normalize: (x/255 - mean) / std, CHW
+        // Normalize: (x/255 - mean) / std, CHW, BGR per PP-OCRv6 yml.
         let mut arr = Array4::<f32>::zeros((1, 3, new_h as usize, new_w as usize));
         for y in 0..new_h as usize {
             for x in 0..new_w as usize {
                 let p = resized.get_pixel(x as u32, y as u32);
-                arr[[0, 0, y, x]] = (p.0[0] as f32 / 255.0 - DET_MEAN[0]) / DET_STD[0];
+                arr[[0, 0, y, x]] = (p.0[2] as f32 / 255.0 - DET_MEAN[0]) / DET_STD[0];
                 arr[[0, 1, y, x]] = (p.0[1] as f32 / 255.0 - DET_MEAN[1]) / DET_STD[1];
-                arr[[0, 2, y, x]] = (p.0[2] as f32 / 255.0 - DET_MEAN[2]) / DET_STD[2];
+                arr[[0, 2, y, x]] = (p.0[0] as f32 / 255.0 - DET_MEAN[2]) / DET_STD[2];
             }
         }
 
@@ -677,7 +685,7 @@ impl RapidOcr {
                     o[0] = ((p[0] * scale_x).round()).clamp(0.0, ow as f32);
                     o[1] = ((p[1] * scale_y).round()).clamp(0.0, oh as f32);
                 }
-                if boxes.len() < 1000 {
+                if boxes.len() < DET_MAX_CANDIDATES {
                     boxes.push(out);
                 }
             }
@@ -745,11 +753,13 @@ impl RapidOcr {
                 .rec_session
                 .run(inputs!["x" => input])
                 .map_err(|e| BobineError::Ort(format!("rec run: {e}")))?;
-            // Output: [B, T, num_classes] CTC log-probabilities.
-            // Paddle2ONNX names the softmax node differently across export
-            // versions (softmax_0.tmp_0, softmax_11.tmp_0, ...) - pick the
-            // first output whose name starts with "softmax", else the
-            // first output.
+            // Output: [B, T, num_classes] CTC output (softmax probabilities
+            // in PP-OCRv6; v5 exports were log-probabilities, argmax is the
+            // same). Paddle2ONNX names the output differently across export
+            // versions: PP-OCRv6 uses single output `fetch_name_0`, older
+            // exports use `softmax_0.tmp_0` etc. Pick the first
+            // `softmax*` output, else the first output, and align the
+            // charset from the actual class count.
             let logits_view = outputs
                 .iter()
                 .find(|(k, _)| k.starts_with("softmax"))
@@ -970,14 +980,40 @@ mod tests {
     }
 
     #[test]
-    fn rec_input_keeps_aspect_and_normalizes() {
+    fn rec_input_keeps_aspect_and_normalizes_bgr() {
         let img = image::RgbImage::from_pixel(20, 10, image::Rgb([255, 255, 255]));
         let crop = image::DynamicImage::ImageRgb8(img);
         let a = rec_input(&crop).expect("valid crop");
         assert_eq!(a.shape(), &[3, 48, 96]); // 20 * 48/10
         assert!((a[[0, 0, 0]] - 1.0).abs() < 1e-6); // (255/255 - 0.5)/0.5
+        // RGB [10, 20, 30] becomes BGR channels [30, 20, 10].
+        let mut color = image::RgbImage::new(8, 8);
+        color.put_pixel(0, 0, image::Rgb([10, 20, 30]));
+        let c = rec_input(&image::DynamicImage::ImageRgb8(color)).unwrap();
+        assert!((c[[0, 0, 0]] - (30.0 / 255.0 - 0.5) / 0.5).abs() < 1e-6);
+        assert!((c[[1, 0, 0]] - (20.0 / 255.0 - 0.5) / 0.5).abs() < 1e-6);
+        assert!((c[[2, 0, 0]] - (10.0 / 255.0 - 0.5) / 0.5).abs() < 1e-6);
         let tiny = image::DynamicImage::ImageRgb8(image::RgbImage::new(2, 2));
         assert!(rec_input(&tiny).is_none());
+    }
+
+    #[test]
+    fn align_charset_handles_v6_class_counts() {
+        let mut characters: Vec<String> = (0..6904).map(|i| format!("c{i}")).collect();
+        let mut aligned = false;
+        RapidOcr::align_charset(&mut characters, &mut aligned, 6906);
+        assert_eq!(characters.len(), 6906);
+        assert_eq!(characters[0], "");
+        assert_eq!(characters[6905], " ");
+        // Alignment is idempotent once the flag is set.
+        RapidOcr::align_charset(&mut characters, &mut aligned, 6906);
+        assert_eq!(characters.len(), 6906);
+
+        let mut full: Vec<String> = (0..18708).map(|i| format!("c{i}")).collect();
+        let mut aligned = false;
+        RapidOcr::align_charset(&mut full, &mut aligned, 18710);
+        assert_eq!(full.len(), 18710);
+        assert_eq!(full[18709], " ");
     }
 
     #[test]

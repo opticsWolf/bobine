@@ -108,8 +108,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or_else(|| {
             hub_file(
                 &cache,
-                "models--opticsWolf--rapidocr-ppocrv5-onnx",
-                "ppocrv5_det_infer.onnx",
+                "models--opticsWolf--rapidocr-ppocrv6-onnx",
+                "ppocrv6_small_det.onnx",
             )
         });
     let rec_path = std::env::var_os("BOB_REC_PATH")
@@ -117,8 +117,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or_else(|| {
             hub_file(
                 &cache,
-                "models--opticsWolf--rapidocr-ppocrv5-onnx",
-                "ppocrv5_rec_infer.onnx",
+                "models--opticsWolf--rapidocr-ppocrv6-onnx",
+                "ppocrv6_small_rec.onnx",
             )
         });
     let dict_path = std::env::var_os("BOB_DICT_PATH")
@@ -126,8 +126,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .or_else(|| {
             let p = hub_file(
                 &cache,
-                "models--opticsWolf--rapidocr-ppocrv5-onnx",
-                "ppocrv5_dict.txt",
+                "models--opticsWolf--rapidocr-ppocrv6-onnx",
+                "ppocrv6_small_dict.txt",
             );
             p.exists().then_some(p)
         });

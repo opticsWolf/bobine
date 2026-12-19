@@ -4,8 +4,8 @@ use pyo3::prelude::*;
 
 use crate::config::{
     ConverterConfig, Device, FormulaBackend, ImageMode, MathOpts, ModelOpts, ModelPrecision,
-    ModelQuantization, Precision, ProviderOpts, RenderHealthOpts, RenderOpts, RoutingMode,
-    RoutingOpts, TableBackend, TextOpts,
+    ModelQuantization, OcrModelTier, Precision, ProviderOpts, RenderHealthOpts, RenderOpts,
+    RoutingMode, RoutingOpts, TableBackend, TextOpts,
 };
 use crate::converter::{HybridConverter, ProgressHooks};
 
@@ -85,6 +85,32 @@ pub enum PyModelPrecision {
 pub enum PyModelQuantization {
     Fp32,
     Int8,
+}
+
+/// PP-OCRv6 tier: `Small` (default, ~31 MB) or `Medium` (opt-in, ~139 MB).
+#[pyclass(eq, eq_int, from_py_object, name = "OcrModelTier")]
+#[derive(Clone, PartialEq)]
+pub enum PyOcrModelTier {
+    Small,
+    Medium,
+}
+
+impl From<PyOcrModelTier> for OcrModelTier {
+    fn from(v: PyOcrModelTier) -> Self {
+        match v {
+            PyOcrModelTier::Small => OcrModelTier::Small,
+            PyOcrModelTier::Medium => OcrModelTier::Medium,
+        }
+    }
+}
+
+impl From<OcrModelTier> for PyOcrModelTier {
+    fn from(v: OcrModelTier) -> Self {
+        match v {
+            OcrModelTier::Small => PyOcrModelTier::Small,
+            OcrModelTier::Medium => PyOcrModelTier::Medium,
+        }
+    }
 }
 
 #[pyclass(eq, eq_int, from_py_object, name = "TableBackend")]
@@ -182,6 +208,7 @@ impl PyConverterConfig {
         document_timeout_secs = None,
         ocr_cache_max_entries = 32usize,
         ocr_cache_max_bytes = 8388608usize,
+        ocr_model_tier = PyOcrModelTier::Small,
     ))]
     #[allow(clippy::too_many_arguments)] // Flat Python constructor mirrors ConverterConfig's fields.
     fn new(
@@ -242,6 +269,7 @@ impl PyConverterConfig {
         document_timeout_secs: Option<f64>,
         ocr_cache_max_entries: usize,
         ocr_cache_max_bytes: usize,
+        ocr_model_tier: PyOcrModelTier,
     ) -> PyResult<Self> {
         // Execution-provider selection is resolved at runtime against the
         // loaded ONNX Runtime library (ORT_DYLIB_PATH). Requesting an
@@ -281,6 +309,7 @@ impl PyConverterConfig {
                     PyModelQuantization::Fp32 => ModelQuantization::Fp32,
                     PyModelQuantization::Int8 => ModelQuantization::Int8,
                 },
+                ocr_model_tier: ocr_model_tier.into(),
                 ocr_lang,
                 table_backend: table_backend.into(),
                 potatr_node_threshold,
@@ -371,6 +400,10 @@ impl PyConverterConfig {
     #[getter]
     fn ocr_lang(&self) -> String {
         self.inner.models.ocr_lang.clone()
+    }
+    #[getter]
+    fn ocr_model_tier(&self) -> PyOcrModelTier {
+        self.inner.models.ocr_model_tier.into()
     }
     /// Where each pass runs (`auto` / `cpu` / `cuda`).
     #[getter]
@@ -1521,6 +1554,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyTableBackend>()?;
     m.add_class::<PyModelPrecision>()?;
     m.add_class::<PyModelQuantization>()?;
+    m.add_class::<PyOcrModelTier>()?;
     m.add_class::<PyConverterConfig>()?;
     m.add_class::<PyHybridConverter>()?;
     m.add_function(wrap_pyfunction!(convert_to_markdown, m)?)?;

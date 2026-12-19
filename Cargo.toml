@@ -1,6 +1,6 @@
 [package]
 name = "bobine"
-version = "0.12.0"
+version = "0.13.0"
 edition = "2024"
 rust-version = "1.88"
 description = "PDF / Office / text → Markdown ingestion engine with ONNX formula OCR (TexTeller), layout analysis and OCR"
@@ -55,7 +55,7 @@ office_oxide = "0.1"
 # fresh resolve took 2.0.0-rc.15, which broke this crate: rc.15 makes
 # `Session::builder` take an `&Environment` and turns
 # `ExecutionProvider::is_available` into an associated function. Same pin
-# as embroider 0.17.0.
+# as embroider 0.17.1.
 ort = { version = "=2.0.0-rc.13", features = ["load-dynamic", "cuda", "rocm", "directml", "openvino", "coreml", "tensorrt", "half"] }
 
 # Shared ONNX plumbing: provider mapping, clone-and-fallback registration,

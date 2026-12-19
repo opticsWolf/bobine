@@ -94,16 +94,32 @@ const LAYOUT_LABELS_FILENAME: &str = "labels.txt";
 /// (Apache-2.0, byte-identical to the official PaddlePaddle export).
 const LAYOUT_REV: &str = "cee9ee321d3460a25b497d899aa4719b4a5800ba";
 
-/// PP-OCRv5 mobile det + rec exports (Apache-2.0, byte-identical to the
-/// official PaddlePaddle ONNX). The rec export carries no charset
-/// metadata — the dict below (18,383 lines → 18,385 classes via
-/// blank+space alignment) travels with the weights.
-const OCR_REPO: (&str, &str) = ("opticsWolf", "rapidocr-ppocrv5-onnx");
-const OCR_DET_FILENAME: &str = "ppocrv5_det_infer.onnx";
-const OCR_REC_FILENAME: &str = "ppocrv5_rec_infer.onnx";
-const OCR_DICT_FILENAME: &str = "ppocrv5_dict.txt";
-/// Pinned hub revision for the PP-OCRv5 det + rec + dict.
-const OCR_REV: &str = "d19f569c677b3b883276a901a2cefe1aaf0e36a6";
+/// PP-OCRv6 det + rec exports (Apache-2.0, byte-identical to the official
+/// PaddlePaddle ONNX files, mirrored with extracted charset text files).
+/// Small is the default (~31 MB); medium is opt-in (~139 MB). The rec
+/// exports carry no charset metadata, so the dictionary travels with the
+/// weights: small/medium share 18,708 chars (18,710 classes), tiny has a
+/// separate 6,904-char dictionary (not exposed as a tier yet).
+const OCR_REPO: (&str, &str) = ("opticsWolf", "rapidocr-ppocrv6-onnx");
+/// Pinned hub revision for the PP-OCRv6 mirror.
+const OCR_REV: &str = "e6d613f639d843527101f570972931704baf07ea";
+
+/// Auto-download filenames for the selected PP-OCRv6 tier.
+fn ocr_filenames(tier: crate::config::OcrModelTier) -> (&'static str, &'static str, &'static str) {
+    use crate::config::OcrModelTier;
+    match tier {
+        OcrModelTier::Small => (
+            "ppocrv6_small_det.onnx",
+            "ppocrv6_small_rec.onnx",
+            "ppocrv6_small_dict.txt",
+        ),
+        OcrModelTier::Medium => (
+            "ppocrv6_medium_det.onnx",
+            "ppocrv6_medium_rec.onnx",
+            "ppocrv6_medium_dict.txt",
+        ),
+    }
+}
 
 /// Download a file from HuggingFace through the shared hub cache (see
 /// [`crate::hub_cache`]): `cache_dir` is the hub-cache root, the file
@@ -214,8 +230,10 @@ fn mix_hash_bytes(h: &mut u64, bytes: &[u8]) {
 fn ocr_cache_key(
     img: &image::DynamicImage,
     ocr_lang: &str,
+    tier: crate::config::OcrModelTier,
     det_path: Option<&Path>,
     rec_path: Option<&Path>,
+    dict_path: Option<&Path>,
 ) -> u64 {
     let mut h = 0xcbf29ce484222325u64;
     mix_hash(&mut h, ((img.width() as u64) << 32) | img.height() as u64);
@@ -223,6 +241,7 @@ fn ocr_cache_key(
     mix_hash(&mut h, bytes.len() as u64);
     mix_hash_bytes(&mut h, bytes);
     mix_hash_bytes(&mut h, ocr_lang.as_bytes());
+    mix_hash_bytes(&mut h, tier.as_str().as_bytes());
     mix_hash_bytes(&mut h, OCR_REPO.0.as_bytes());
     mix_hash_bytes(&mut h, OCR_REPO.1.as_bytes());
     mix_hash_bytes(&mut h, OCR_REV.as_bytes());
@@ -230,6 +249,9 @@ fn ocr_cache_key(
         mix_hash_bytes(&mut h, p.to_string_lossy().as_bytes());
     }
     if let Some(p) = rec_path {
+        mix_hash_bytes(&mut h, p.to_string_lossy().as_bytes());
+    }
+    if let Some(p) = dict_path {
         mix_hash_bytes(&mut h, p.to_string_lossy().as_bytes());
     }
     h
@@ -272,6 +294,9 @@ pub struct OnnxEngine {
 
     /// Path to the RapidOCR recognition model.
     ocr_rec_path: Option<PathBuf>,
+
+    /// Optional path to the recognition charset dictionary.
+    ocr_dict_path: Option<PathBuf>,
 
     /// Path to a SLANet-plus table-structure model.
     table_model_path: Option<PathBuf>,
@@ -353,6 +378,7 @@ impl OnnxEngine {
             layout_model_path: None,
             ocr_det_path: None,
             ocr_rec_path: None,
+            ocr_dict_path: None,
             table_model_path: None,
             potatr_model_path: None,
         }
@@ -369,6 +395,21 @@ impl OnnxEngine {
             self.ocr_det_path.as_deref() != Some(det) || self.ocr_rec_path.as_deref() != Some(rec);
         self.ocr_det_path = Some(det.to_path_buf());
         self.ocr_rec_path = Some(rec.to_path_buf());
+        if changed {
+            self.ocr_cache.clear();
+        }
+    }
+
+    /// Set local OCR detection + recognition models plus an explicit charset
+    /// dictionary. Use this for PP-OCRv6 ONNX files, which carry no charset
+    /// metadata; `set_ocr_models` remains the metadata-only legacy path.
+    pub fn set_ocr_models_with_dict(&mut self, det: &Path, rec: &Path, dict: &Path) {
+        let changed = self.ocr_det_path.as_deref() != Some(det)
+            || self.ocr_rec_path.as_deref() != Some(rec)
+            || self.ocr_dict_path.as_deref() != Some(dict);
+        self.ocr_det_path = Some(det.to_path_buf());
+        self.ocr_rec_path = Some(rec.to_path_buf());
+        self.ocr_dict_path = Some(dict.to_path_buf());
         if changed {
             self.ocr_cache.clear();
         }
@@ -479,13 +520,10 @@ impl OnnxEngine {
             &[(LAYOUT_FILENAME, true), (LAYOUT_LABELS_FILENAME, false)],
             Some(LAYOUT_REV),
         )?);
+        let (det_file, rec_file, dict_file) = ocr_filenames(self.config.models.ocr_model_tier);
         out.push(probe(
             &format!("{}/{}", OCR_REPO.0, OCR_REPO.1),
-            &[
-                (OCR_DET_FILENAME, true),
-                (OCR_REC_FILENAME, true),
-                (OCR_DICT_FILENAME, false),
-            ],
+            &[(det_file, true), (rec_file, true), (dict_file, false)],
             Some(OCR_REV),
         )?);
         out.push(probe(
@@ -704,12 +742,13 @@ impl OnnxEngine {
 
     fn ensure_ocr(&mut self) -> Result<()> {
         if self.ocr.is_none() {
+            let (det_file, rec_file, dict_file) = ocr_filenames(self.config.models.ocr_model_tier);
             let det = match self.ocr_det_path.clone() {
                 Some(p) => p,
                 None => hf_fetch(
                     &self.cache_dir,
                     OCR_REPO,
-                    OCR_DET_FILENAME,
+                    det_file,
                     "RapidOCR det",
                     Some(OCR_REV),
                 )?,
@@ -719,21 +758,25 @@ impl OnnxEngine {
                 None => hf_fetch(
                     &self.cache_dir,
                     OCR_REPO,
-                    OCR_REC_FILENAME,
+                    rec_file,
                     "RapidOCR rec",
                     Some(OCR_REV),
                 )?,
             };
-            let dict = match self.ocr_rec_path.clone() {
-                // Local rec override: charset from its own metadata.
-                Some(_) => None,
-                None => Some(hf_fetch(
-                    &self.cache_dir,
-                    OCR_REPO,
-                    OCR_DICT_FILENAME,
-                    "RapidOCR dict",
-                    Some(OCR_REV),
-                )?),
+            let dict = match self.ocr_dict_path.clone() {
+                Some(p) => Some(p),
+                None => match self.ocr_rec_path.clone() {
+                    // Local rec override without an explicit dict: charset
+                    // from its own metadata (legacy behaviour).
+                    Some(_) => None,
+                    None => Some(hf_fetch(
+                        &self.cache_dir,
+                        OCR_REPO,
+                        dict_file,
+                        "RapidOCR dict",
+                        Some(OCR_REV),
+                    )?),
+                },
             };
             let providers = self.providers_for("ocr");
             info!(
@@ -762,8 +805,10 @@ impl OnnxEngine {
         let key = ocr_cache_key(
             img,
             &self.config.models.ocr_lang,
+            self.config.models.ocr_model_tier,
             self.ocr_det_path.as_deref(),
             self.ocr_rec_path.as_deref(),
+            self.ocr_dict_path.as_deref(),
         );
         if let Some(lines) = cache.get(key) {
             return Ok(lines);
@@ -1035,7 +1080,7 @@ mod tests {
             [
                 crate::tex_teller::TEX_TELLER_REPO,
                 "opticsWolf/pp-doclayout-plus-l-onnx",
-                "opticsWolf/rapidocr-ppocrv5-onnx",
+                "opticsWolf/rapidocr-ppocrv6-onnx",
                 "opticsWolf/slanet-plus-onnx",
             ]
         );
@@ -1083,14 +1128,42 @@ mod tests {
         let layout = &reps[1];
         assert!(layout.files.contains_key(LAYOUT_FILENAME));
         let ocr = &reps[2];
-        assert!(ocr.files.contains_key(OCR_DET_FILENAME));
-        assert!(ocr.files.contains_key(OCR_REC_FILENAME));
+        let (det_file, rec_file, dict_file) = ocr_filenames(crate::config::OcrModelTier::Small);
+        assert_eq!(ocr.repo, "opticsWolf/rapidocr-ppocrv6-onnx");
+        assert!(ocr.files.contains_key(det_file));
+        assert!(ocr.files.contains_key(rec_file));
+        assert!(ocr.files.contains_key(dict_file));
         let table = &reps[3];
         assert!(
             table
                 .files
                 .contains_key(crate::rapid_table::SLANET_PLUS_FILENAME)
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn model_status_medium_tier_selects_medium_files() {
+        let dir = std::env::temp_dir().join(format!("bobine-status-med-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = ConverterConfig {
+            models: crate::config::ModelOpts {
+                ocr_model_tier: crate::config::OcrModelTier::Medium,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let engine = OnnxEngine::new(&cfg, &dir);
+        let reps = engine.model_status().unwrap();
+        let ocr = &reps[2];
+        let (det_file, rec_file, dict_file) = ocr_filenames(crate::config::OcrModelTier::Medium);
+        assert!(ocr.files.contains_key(det_file));
+        assert!(ocr.files.contains_key(rec_file));
+        assert!(ocr.files.contains_key(dict_file));
+        assert!(det_file.contains("medium"));
+        assert!(rec_file.contains("medium"));
+        assert!(dict_file.contains("medium"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1138,13 +1211,20 @@ mod tests {
         let mut rgb = image::RgbImage::new(10, 10);
         rgb.put_pixel(0, 0, image::Rgb([1, 2, 3]));
         let b = image::DynamicImage::ImageRgb8(rgb);
-        let k1 = ocr_cache_key(&a, "en", None, None);
-        let k2 = ocr_cache_key(&b, "en", None, None);
-        let k3 = ocr_cache_key(&a, "ch", None, None);
-        let k4 = ocr_cache_key(&a, "en", Some(Path::new("det.onnx")), None);
+        let small = crate::config::OcrModelTier::Small;
+        let medium = crate::config::OcrModelTier::Medium;
+        let k1 = ocr_cache_key(&a, "en", small, None, None, None);
+        let k2 = ocr_cache_key(&b, "en", small, None, None, None);
+        let k3 = ocr_cache_key(&a, "ch", small, None, None, None);
+        let k4 = ocr_cache_key(&a, "en", small, Some(Path::new("det.onnx")), None, None);
+        let k5 = ocr_cache_key(&a, "en", medium, None, None, None);
+        let k6 = ocr_cache_key(&a, "en", small, None, None, Some(Path::new("dict.txt")));
         assert_ne!(k1, k2, "different pixels hash differently");
         assert_ne!(k1, k3, "language change invalidates");
         assert_ne!(k1, k4, "model path change invalidates");
+        assert_ne!(k1, k5, "tier change invalidates");
+        assert_ne!(k1, k6, "dict path change invalidates");
+        assert_eq!(k5, ocr_cache_key(&a, "en", medium, None, None, None));
     }
 
     #[test]
@@ -1157,6 +1237,13 @@ mod tests {
         engine.ocr_cache.insert(7, &[test_ocr_line("cached")]);
         assert_eq!(engine.ocr_cache.entries.len(), 1);
         engine.set_ocr_models(Path::new("d.onnx"), Path::new("r.onnx"));
+        assert!(engine.ocr_cache.entries.is_empty());
+        engine.ocr_cache.insert(7, &[test_ocr_line("cached")]);
+        engine.set_ocr_models_with_dict(
+            Path::new("d.onnx"),
+            Path::new("r.onnx"),
+            Path::new("dict.txt"),
+        );
         assert!(engine.ocr_cache.entries.is_empty());
         engine.ocr_cache.insert(7, &[test_ocr_line("cached")]);
         engine.close();
