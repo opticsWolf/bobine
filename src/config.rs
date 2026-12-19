@@ -462,6 +462,41 @@ pub enum TableBackend {
     /// POTATR on pages with words, SLANet fallback elsewhere (P2).
     Auto,
 }
+/// PP-OCRv6 model tier. Small is the default; medium is opt-in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum OcrModelTier {
+    /// 7.7M-parameter small detector + recognizer (~31 MB ONNX bundle).
+    #[default]
+    Small,
+    /// 34.5M-parameter medium detector + recognizer (~139 MB ONNX bundle).
+    Medium,
+}
+
+impl OcrModelTier {
+    /// The accepted words, in the order the docs list them.
+    pub const ALL: [&'static str; 2] = ["small", "medium"];
+
+    pub fn parse(word: &str) -> Result<Self, String> {
+        match word.trim().to_ascii_lowercase().as_str() {
+            "small" => Ok(Self::Small),
+            "medium" => Ok(Self::Medium),
+            other => Err(format!(
+                "ocr_model_tier must be one of {}, got '{}'",
+                Self::ALL.join(", "),
+                other
+            )),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Small => "small",
+            Self::Medium => "medium",
+        }
+    }
+}
+
 /// Model-selection knobs (weights, backends, language).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[non_exhaustive]
@@ -474,6 +509,11 @@ pub struct ModelOpts {
     /// Formula-recognizer weight selection (accuracy vs memory). See
     /// [`ModelQuantization`].
     pub model_quantization: ModelQuantization,
+
+    /// PP-OCRv6 tier used when OCR weights are auto-downloaded. Small is
+    /// the default; medium trades ~4.5x download/params for higher accuracy.
+    #[serde(default)]
+    pub ocr_model_tier: OcrModelTier,
 
     /// OCR recognition language hint (e.g. "en", "ch", "ja", "latin").
     ///
@@ -523,6 +563,7 @@ config_setters!(ModelOpts {
     with_formula_backend => formula_backend: FormulaBackend,
     with_model_precision => model_precision: ModelPrecision,
     with_model_quantization => model_quantization: ModelQuantization,
+    with_ocr_model_tier => ocr_model_tier: OcrModelTier,
     with_ocr_lang => ocr_lang: String,
     with_table_backend => table_backend: TableBackend,
     with_potatr_node_threshold => potatr_node_threshold: f32,
@@ -805,6 +846,7 @@ impl Default for ModelOpts {
             formula_backend: FormulaBackend::TexTeller,
             model_precision: ModelPrecision::Fp32,
             model_quantization: ModelQuantization::Fp32,
+            ocr_model_tier: OcrModelTier::Small,
             ocr_lang: "en".to_string(),
             table_backend: TableBackend::Slanet,
             potatr_node_threshold: 0.8,
@@ -1074,6 +1116,7 @@ mod tests {
         assert_eq!(c.models.formula_backend, FormulaBackend::TexTeller);
         assert_eq!(c.models.model_precision, ModelPrecision::Fp32);
         assert_eq!(c.models.model_quantization, ModelQuantization::Fp32);
+        assert_eq!(c.models.ocr_model_tier, OcrModelTier::Small);
         assert!(c.health.render_gate_enabled);
         assert_eq!(c.health.render_gate_min_layer_words, 30);
         assert_eq!(c.health.render_gate_min_jaccard, 0.35);
@@ -1112,6 +1155,7 @@ mod tests {
             "model_precision",
             "device",
             "precision",
+            "ocr_model_tier",
             "ocr_lang",
             "detect_headings",
             "scanned_text_threshold",
@@ -1157,6 +1201,22 @@ mod tests {
         assert!(err.contains("int8"), "{err}");
         let err = Precision::parse("fp8").unwrap_err();
         assert!(err.contains("auto, fp32, fp16, int8"), "{err}");
+    }
+
+    #[test]
+    fn ocr_tier_words_and_default() {
+        assert_eq!(OcrModelTier::default(), OcrModelTier::Small);
+        for word in OcrModelTier::ALL {
+            assert_eq!(OcrModelTier::parse(word).unwrap().as_str(), word);
+        }
+        let err = OcrModelTier::parse("tiny").unwrap_err();
+        assert!(err.contains("small, medium"), "{err}");
+        assert!(err.contains("'tiny'"), "{err}");
+        // Missing field in older configs falls back to small.
+        let mut v = serde_json::to_value(ConverterConfig::default()).unwrap();
+        v.as_object_mut().unwrap().remove("ocr_model_tier");
+        let parsed: ConverterConfig = serde_json::from_value(v).unwrap();
+        assert_eq!(parsed.models.ocr_model_tier, OcrModelTier::Small);
     }
 
     #[test]

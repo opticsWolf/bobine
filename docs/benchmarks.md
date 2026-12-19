@@ -378,6 +378,25 @@ They skip — never fail — when `ORT_DYLIB_PATH` is unset or the model cache
 cannot supply the weights, fail when a page silently falls back from ONNX to
 the fast path, and re-record with `BOBINE_UPDATE_GOLDENS=1`.
 
+## 0.13 OCR model measurements (CPU)
+
+0.13.0 replaces PP-OCRv5 mobile with **PP-OCRv6 small** (default; medium
+opt-in via `ocr_model_tier`, ~139 MB) from
+`opticsWolf/rapidocr-ppocrv6-onnx` at revision
+`e6d613f639d843527101f570972931704baf07ea`. ORT 1.28.1 CPU, same fixture
+config as the goldens:
+
+| Check | Result |
+|---|---|
+| `scanned_page` Auto + Surgical goldens (warm) | 8.96 s total (0.12 PP-OCRv5 pair: 8.60 s); both match, output improves `× squared` → `x squared` |
+| `2608.05540.auto` golden (cold model/session build) | 202.24 s; one improved figure-axis line (`-- 1st Order 10-6 10-2 Time step τ`) |
+| Medium tier smoke on `scanned_page` | 24.56 s cold including the ~139 MB mirror download; output matches small on the fixture |
+
+PP-OCRv6 uses BGR inputs, DB thresholds `0.2 / 0.45 / 1.4` (max candidates
+3000), an 18,708-char dictionary (18,710 classes), and CTC-only inference
+output. Per-run OCR million-pixel benchmarks were not re-run for this
+release; the table above is the targeted verification evidence.
+
 ## 0.12 model-path measurements (single short runs, CPU)
 
 Same reference machine and fixture config as the 0.10.4 baseline above, ORT

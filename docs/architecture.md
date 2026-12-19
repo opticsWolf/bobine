@@ -5,10 +5,12 @@ in Rust (`bobine_rs` crate) with Python bindings via PyO3/maturin
 (`import bobine`). This document explains how the pieces fit, the data
 flows, and the non-obvious invariants.
 
-> Current release: **0.12.0**. The model-path changes (bounded/gated
-> TexTeller decodes, direct KV-cache chaining, in-memory formula crops,
-> page-level OCR + bounded content-hash OCR cache, provider fallback/probe)
-> are integrated in the sections below; 0.12 adds no breaking API change.
+> Current release: **0.13.0**. OCR now defaults to **PP-OCRv6 small**
+> (medium opt-in via `ocr_model_tier`), sourced from the first-party mirror
+> `opticsWolf/rapidocr-ppocrv6-onnx` with BGR preprocessing, PP-OCRv6 DB
+> thresholds, an 18,708-character dictionary, and tier-aware cache/status
+> keys; the 0.12 model-path changes remain in the sections below. 0.13 is
+> additive and adds no breaking API change.
 
 > Template: `legacy/docs/architecture.md` (pure-Python bobine v0.2.0).
 
@@ -21,7 +23,7 @@ flows, and the non-obvious invariants.
   (docx/xlsx/pptx/doc/xls/ppt), and text documents (txt/md) to markdown.
 - Formula recognition via **TexTeller** ONNX (ViT encoder → RoBERTa decoder).
 - Page layout analysis via **PP-DocLayout_plus-L** (RT-DETR); text OCR
-  via **PP-OCRv5** det+rec ONNX.
+  via **PP-OCRv6** det+rec ONNX (small default, medium opt-in).
 - Expose everything to Python with **zero Python ML dependencies** — no
   torch, no optimum, no opencv. The heavy lifting is pure Rust.
 
@@ -43,7 +45,7 @@ src/
 │                     Provider/Health/Math groups, #[non_exhaustive] with
 │                     with_* builders, #[serde(flatten)] — wire format
 │                     unchanged), RoutingMode, FormulaBackend, ModelPrecision,
-│                     ModelQuantization, ImageMode (Link/EmbedBase64) +
+│                     ModelQuantization, OcrModelTier, ImageMode (Link/EmbedBase64) +
 │                     RenderOpts.image_mode/max_embed_bytes/preserve_layout;
 │                     Device/Precision vocabulary + runtime_plan() (pure:
 │                     the CUDA state is an argument)
@@ -358,7 +360,7 @@ Five lazy slots, each loaded on first use and cached:
 |---|---|---|
 | `tex_teller` | HuggingFace via `hf-hub` (blocking): `ModelQuantization::Fp32` (default) and `Int8` both resolve to the unified `opticsWolf/texteller3-onnx` serving repo (TexTeller3 canonical + OleehyO merged decoder, weight-identical; int8 byte-verified against the former Ji-Ha blobs), pinned revision | `ensure_tex_teller()` |
 | `layout` | First-party HF `opticsWolf/pp-doclayout-plus-l-onnx` PP-DocLayout_plus-L (Apache-2.0; auto-download, probe-first) or local path (`set_layout_model()`) | `ensure_layout()` |
-| `ocr` | First-party HF `opticsWolf/rapidocr-ppocrv5-onnx` PP-OCRv5 det+rec+dict (Apache-2.0; auto-download, probe-first) or local paths (`set_ocr_models()`) | `ensure_ocr()` |
+| `ocr` | First-party HF `opticsWolf/rapidocr-ppocrv6-onnx` PP-OCRv6 det+rec+dict (small default, medium opt-in; Apache-2.0; auto-download, probe-first) or local paths (`set_ocr_models()` / `set_ocr_models_with_dict()`) | `ensure_ocr()` |
 | `table` | First-party `opticsWolf/slanet-plus-onnx` (byte-identical to RapidAI/RapidTable v2.0.0, Apache-2.0; ~7.8 MB) or local path via `set_table_model()` | `ensure_table()` (lazy — only on table regions) |
 | `potatr` | First-party `opticsWolf/potatr-onnx` (kensho/POTATR-v1.1-Pub, MIT; ~116 MB) or local path via `set_potatr_model()` | `ensure_potatr()` (lazy — only on qualifying pages when `table_backend` selects Potatr) |
 
@@ -592,20 +594,23 @@ list in `pyproject.toml` does not enable it for local source builds.
   = Paddle DETR path: direct 800x800 resize, /255, boxes already in
   original coords, score >= 0.5). Supersedes the YOLO export (lineage
   review closed by replacement). OCR:
-  first-party `opticsWolf/rapidocr-ppocrv5-onnx`
-  (`ppocrv5_{det,rec}_infer.onnx` + `ppocrv5_dict.txt`, ~22 MB total,
-  Apache-2.0 — byte-identical to the official PaddlePaddle exports).
-  The rec export carries no charset metadata, so the dict travels with
-  the weights and seeds the decoder (18,383 lines → 18,385 classes via
-  the usual blank+space alignment). Server tier evaluated and rejected
-  2026-11-07: 88.1 + 84.5 MB (8x the mobile pair), 3.1x slower det+rec
-  on a clean dense page (6.95 vs 2.23 s CPU), quality at parity with
-  wins split both ways (mobile keeps `Schrödinger`/spacing, server
-  drops a stray `6`) — not mirrored. Label lists / charsets are read from the ONNX models'
-  custom metadata key `character` (falling back to DocStructBench defaults /
-  ASCII); the rec charset is aligned against the model's actual class count
-  at first decode, since exports vary in whether they include the leading
-  CTC blank and trailing space classes.
+  first-party `opticsWolf/rapidocr-ppocrv6-onnx` (pinned revision
+  `e6d613f639d843527101f570972931704baf07ea`, Apache-2.0 — byte-identical
+  to the official PaddlePaddle ONNX exports plus extracted charset text
+  files). `ModelOpts.ocr_model_tier` selects `small` (default: ~31 MB,
+  `ppocrv6_small_{det,rec}.onnx` + 18,708-line dict) or `medium` (opt-in:
+  ~139 MB, same 18,708-line dict); the mirror also carries tiny's 6,904-line
+  dict but tiny is not an exposed tier. PP-OCRv6 inference uses the CTC branch
+  only (NRTR is training-only); small/medium produce 18,710 classes and
+  `align_charset` adds the leading blank + trailing space. The rec exports
+  carry no charset metadata, so the dict travels with the weights; local
+  v6 ONNX overrides use `OnnxEngine::set_ocr_models_with_dict`, while the
+  legacy `set_ocr_models` path still falls back to model metadata/ASCII.
+  The PP-OCRv5 mirror remains available for local overrides; the v5 server
+  tier was previously evaluated and rejected (not mirrored). Label lists /
+  charsets are aligned against the model's actual class count at first decode,
+  since exports vary in whether they include the leading CTC blank and
+  trailing space classes.
 
 ## 9. Version pinning philosophy
 
@@ -640,7 +645,7 @@ error. Set `ORT_DYLIB_PATH` explicitly in CI/dev (e.g. the venv's
 
 Three layers:
 
-1. **Unit tests** (`#[cfg(test)]` modules, 272 lib tests, 2 ignored): pure logic —
+1. **Unit tests** (`#[cfg(test)]` modules, 275 lib tests passed / 2 ignored): pure logic —
    tables parsing, splice/ws_replace, math-font/unicode classifiers,
    TexTeller preprocessing shape/range, white-border trim, LetterBox,
    IoU/NMS, config serde round-trip, Excel renderers (GFM/CSV/JSON schema),
@@ -656,7 +661,8 @@ Three layers:
    0.11 suites `test_source` (10), `test_convert_document` (5), `test_cli`
    (4), `test_jats` (4), `test_phases` (3), `test_pipeline_sources` (2)
    and `test_potatr` (1); 0.12 adds OCR cache/provider tests inside the lib
-   suite. `test_golden_models` pins Auto/Surgical output (opt-in with
+   suite, and 0.13 adds OCR tier/dictionary/cache-key tests.
+   `test_golden_models` pins Auto/Surgical output (opt-in with
    `--ignored`; `BOBINE_GOLDEN_FIXTURES=a,b` restricts a run/update).
 3. **Python bindings** (`python/tests/`, standard-library `unittest`, no
    pytest, no models): a fresh interpreter keeps `onnxruntime` out of
@@ -667,7 +673,7 @@ Three layers:
    model-free conversion through `python -m bobine.serve`; that
    `__init__.pyi` still describes the real object; and the site
    badge/pyproject version guard and that the release matrix still covers
-   every Python bobine claims to support (87 tests, 2 skipped here). CI runs it
+   every Python bobine claims to support (88 tests, 2 skipped here). CI runs it
    in the linux wheel job.
 
    Run: `maturin develop` + `python -m unittest discover -s python/tests`.

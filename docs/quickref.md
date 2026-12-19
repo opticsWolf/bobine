@@ -5,9 +5,9 @@ Python bindings; the Python package imports with **zero ML dependencies**
 (no torch, no optimum, no opencv) and degrades gracefully when optional
 models are missing.
 
-> Current release: **0.12.0** (model-path performance and OCR correctness).
-> 0.12 is additive: existing config wire formats and public APIs stay
-> compatible.
+> Current release: **0.13.0** (PP-OCRv6 OCR; small default, medium opt-in).
+> 0.13 is additive: existing config wire formats and public APIs stay
+> compatible; omitted `ocr_model_tier` defaults to `small`.
 
 > Template: `legacy/docs/quickref.md` (pure-Python bobine v0.2.0).
 
@@ -433,6 +433,7 @@ import json; data = json.loads(doc.json)  # typed values, formulas kept
 | `formula_layout_fallback` | `False` | Layout `equation` regions when text layer has no math fonts |
 | `math_char_threshold` | `30` | Auto: math chars before flagging a page |
 | `scanned_text_threshold` | `50` | Auto: max chars for scanned-page detection |
+| `ocr_model_tier` | `small` | PP-OCRv6 tier: `small` (default, ~31 MB) or `medium` (opt-in, ~139 MB) |
 | `ocr_lang` | `"en"` | CTC charset fallback when the rec model lacks metadata; part of the OCR cache key |
 | `sanitize_ocr` | `True` | Post-OCR LaTeX repair (fence fixup, `\left`/`\right` balance, script split); set `False` to get raw OCR text |
 | `render_gate_enabled` | `True` | Render-health gate master switch (Option C; active only while built against pdf_oxide < 0.3.79, upstream #3098) |
@@ -492,7 +493,15 @@ Errors are `RuntimeError` with stable prefixes: `JATS error: XML parse: …`
 (malformed XML), `JATS error: not a JATS article` (root isn't `<article>`).
 Output dollars are guaranteed balanced (conversion fails otherwise).
 
-## Performance and OCR (0.12.0)
+## Performance and OCR (0.13.0)
+
+- **PP-OCRv6 (0.13).** Default OCR is PP-OCRv6 small (PP-OCRv6 mirror
+  `opticsWolf/rapidocr-ppocrv6-onnx`, revision
+  `e6d613f639d843527101f570972931704baf07ea`): det+rec+18,708-char dict,
+  ~31 MB, 18,710 CTC classes; `ocr_model_tier=medium` selects the ~139 MB
+  medium pair. BGR preprocessing, DB `0.2/0.45/1.4` thresholds and
+  `set_ocr_models_with_dict` for local metadata-less models are included.
+  Local paths can still point at PP-OCRv5.
 
 - **Surgical / TexTeller.** Formula decodes use an area-scaled budget
   (48–192 tokens), reject repetition loops early, require an EOS or stay
@@ -515,7 +524,7 @@ Output dollars are guaranteed balanced (conversion fails otherwise).
 - **Measured (CPU, ORT 1.28.1, `2608.05540`):** Surgical ~203 s (baseline
   994 s), Auto ~199 s (baseline 385 s); `formula_sample.png` fp32 minimum
   0.94 s with identical output; `scanned_page` Auto + Surgical goldens match
-  in 8.6 s total.
+  in 8.6 s total (0.12, PP-OCRv5) and 8.96 s total (0.13, PP-OCRv6 small).
 
 ## OCR sanitizer (v0.6.1)
 
@@ -529,6 +538,9 @@ ONNX-path markdown passes through `sanitize.rs` when
 ```python
 # scanned document — force full pipeline at high dpi
 bobine.ConverterConfig(routing_mode=bobine.RoutingMode.Always, render_dpi=300)
+
+# PP-OCRv6 medium tier (higher accuracy, ~139 MB instead of ~31 MB)
+bobine.ConverterConfig(ocr_model_tier=bobine.OcrModelTier.Medium)
 
 # fastest: text layer only, never touch ONNX
 bobine.ConverterConfig(routing_mode=bobine.RoutingMode.Never, use_onnx=False)
@@ -645,7 +657,9 @@ more than ~2 s per formula crop.
 | TexTeller encoder + decoder + tokenizer (fp32, default) | auto-download from HuggingFace `opticsWolf/texteller3-onnx` into the hub cache | ~1.19 GB |
 | TexTeller encoder + decoder fp16 | same unified repo (`*_fp16.onnx` pair, pure-fp16 compute; measured 28-29/30 exact parity with fp32) | ~598 MB |
 | RapidLayout (PP-DocLayout_plus-L) | auto-download from HF `opticsWolf/pp-doclayout-plus-l-onnx` (Apache-2.0) into the hub cache, or `set_layout_model` | ~130 MB |
-| RapidOCR PP-OCRv5 det + rec + dict | auto-download from HF `opticsWolf/rapidocr-ppocrv5-onnx` (Apache-2.0) into the hub cache, or `set_ocr_models` | ~22 MB |
+| RapidOCR PP-OCRv6 small det + rec + dict | auto-download from HF `opticsWolf/rapidocr-ppocrv6-onnx` (Apache-2.0) into the hub cache, or `set_ocr_models_with_dict` | ~31 MB |
+| RapidOCR PP-OCRv6 medium det + rec + dict | opt-in via `ocr_model_tier=OcrModelTier.Medium` (same repo; Apache-2.0) | ~139 MB |
+| RapidOCR PP-OCRv5 det + rec + dict (legacy) | previous mirror `opticsWolf/rapidocr-ppocrv5-onnx`, usable via local `set_ocr_models` | ~22 MB |
 | RapidTable (SLANet-plus) | auto-download from HF `opticsWolf/slanet-plus-onnx` (Apache-2.0) into the hub cache, or `set_table_model` | ~7.8 MB |
 | POTATR page tables (opt-in via `table_backend`) | auto-download from HF `opticsWolf/potatr-onnx` (MIT) into the hub cache, or `set_potatr_model` | ~116 MB |
 | TexTeller Int8 (opt-in CPU speed tier) | auto-download from HF `opticsWolf/texteller3-onnx` into the hub cache (KV-cache-capable merged graph) | ~303 MB |
@@ -666,9 +680,9 @@ probe, and — since 0.9 — the one runtime locator and CUDA-DLL preparation
 ## Testing
 
 ```bash
-cargo test                 # 272 lib (2 ignored; ORT_DYLIB_PATH required) + integration suites
+cargo test                 # 275 lib passed / 2 ignored (ORT_DYLIB_PATH required) + integration suites
 ORT_DYLIB_PATH=... cargo test --test test_converter   # incl. full-paper AUTO run
-maturin develop && python -m unittest discover -s python/tests   # 87 bindings tests (stdlib, no pytest)
+maturin develop && python -m unittest discover -s python/tests   # 88 bindings tests (stdlib, no pytest)
 ```
 
 The bindings tests cover what only an interpreter can show: a fresh

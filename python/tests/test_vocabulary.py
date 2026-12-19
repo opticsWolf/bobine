@@ -71,6 +71,12 @@ class Resolution(unittest.TestCase):
             )
         self.assertIn("conflicts", str(err.exception))
 
+    def test_ocr_model_tier_defaults_to_small_and_accepts_medium(self):
+        cfg = bobine.ConverterConfig()
+        self.assertEqual(cfg.ocr_model_tier, bobine.OcrModelTier.Small)
+        medium = bobine.ConverterConfig(ocr_model_tier=bobine.OcrModelTier.Medium)
+        self.assertEqual(medium.ocr_model_tier, bobine.OcrModelTier.Medium)
+
 
 class Describe(unittest.TestCase):
     def test_describe_before_any_session(self):

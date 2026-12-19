@@ -1,5 +1,52 @@
 # Changelog — bobine
 
+## 0.13.0 — 2026-12-19
+
+Default OCR moves from PP-OCRv5 mobile to **PP-OCRv6 small**; **medium** is
+opt-in via `ModelOpts.ocr_model_tier` / Python
+`ConverterConfig(ocr_model_tier=bobine.OcrModelTier.Medium)`. Both source
+from the first-party mirror `opticsWolf/rapidocr-ppocrv6-onnx` at pinned
+revision `e6d613f639d843527101f570972931704baf07ea` (byte-identical official
+PaddlePaddle ONNX files + extracted charset files; Apache-2.0). Additive
+release: existing config JSON/TOML and public APIs continue to work;
+`ModelOpts.ocr_model_tier` defaults to `small`, and the older PP-OCRv5
+mirror remains usable through local paths.
+
+### Changed
+
+- **PP-OCRv6 preprocessing and DB postprocess.** BGR tensors (detection and
+  recognition) per official `inference.yml`; detector thresholds
+  `thresh=0.2`, `box_thresh=0.45`, `unclip_ratio=1.4`, max candidates 3000.
+  No NRTR inference path is needed: PP-OCRv6 feeds CTC only at inference.
+- **PP-OCRv6 charset.** Small/medium share the 18,708-character dictionary
+  (18,710 classes with blank + space); tiny has a separate 6,904-character
+  dictionary (mirrored, not exposed as a tier). The single `fetch_name_0`
+  rec output is handled by the existing first-output fallback.
+- **OCR tier selection.** Additive `OcrModelTier::{Small, Medium}` on
+  `ModelOpts` (serde/words `small`/`medium`, default `small`), Python
+  `OcrModelTier`, `ConverterConfig(ocr_model_tier=...)` getter, tier-aware
+  `model_status()` files and OCR cache key (tier + dict path included).
+- **Local metadata-less models.** Additive
+  `OnnxEngine::set_ocr_models_with_dict(det, rec, dict)`; the old
+  `set_ocr_models` path keeps metadata/ASCII fallback.
+- **Docs/site/model card.** README, quickref, architecture, site and
+  `docs/plan_0.13_ppocrv6.md` updated; model mirror published at
+  `https://huggingface.co/opticsWolf/rapidocr-ppocrv6-onnx`.
+- **embroider 0.17.0 → 0.17.1.** Lockfile-only bump inside the existing
+  `>=0.15, <0.18` range. 0.17.1 disables `tokenizers`'s default
+  `esaxx_fast` feature, dropping the `/MT` native archive and Windows
+  MSVC CRT mismatch downstream; no API or model changes, same
+  `ort =2.0.0-rc.13` pin.
+
+### Golden changes (deliberate)
+
+- `tests/golden/models/scanned_page.{auto,surgical}.golden.md`:
+  PP-OCRv6 reads `x squared` instead of v5's `× squared` (v6 small;
+  warm Auto + Surgical pair 8.96 s CPU vs 8.60 s v5).
+- `tests/golden/models/2608.05540.auto.golden.md`: figure axis line now
+  recovers `-- 1st Order 10-6 10-2 Time step τ` instead of the garbled
+  `1stOrder ... t` (one line; Auto run 202.24 s CPU cold model build).
+
 ## 0.12.0 — 2026-12-18
 
 The 0.12.0 performance and correctness release for the Surgical, TexTeller
