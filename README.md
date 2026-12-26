@@ -92,10 +92,14 @@ export ORT_DYLIB_PATH=/path/to/onnxruntime.dll   # e.g. <venv>/Lib/site-packages
 ### Version rules
 
 `ort` loads the library dynamically (`load-dynamic`, no CUDA-version
-coupling) and refuses runtimes older than 1.28 (`BadVersion`). The extras
-pin exactly `1.31.1`, the one runtime shared with okfgraph/embroider
-(embroider `docs/compat.md`). Never install both `onnxruntime` and
-`onnxruntime-gpu` (same module name, they clobber each other).
+coupling) and refuses runtimes older than 1.28 (`BadVersion`). Since 0.13.2
+(embroider 0.17.2), every model open also preflights the library before
+`ort` sees it and returns a clear error naming the file, its version, and
+the minimum instead of panicking when the runtime is missing or too old.
+The extras pin exactly `1.31.1`, the one runtime shared with
+okfgraph/embroider (embroider `docs/compat.md`). Never install both
+`onnxruntime` and `onnxruntime-gpu` (same module name, they clobber each
+other).
 
 ## Quick start (Python)
 

@@ -5,15 +5,18 @@ in Rust (`bobine_rs` crate) with Python bindings via PyO3/maturin
 (`import bobine`). This document explains how the pieces fit, the data
 flows, and the non-obvious invariants.
 
-> Current release: **0.13.1**. Embedded bitmap boxes are flipped to
-> top-down once at construction so placement and captions match the page;
-> `Auto` fast-path pages now cluster vector drawing paths, crop captioned
-> figures, and report `IssueKind::MissingFigure` when a likely figure emits
-> no picture. The 0.13.0 PP-OCRv6 OCR changes remain: **PP-OCRv6 small**
-> default (medium opt-in via `ocr_model_tier`) from
-> `opticsWolf/rapidocr-ppocrv6-onnx`, with BGR preprocessing, PP-OCRv6 DB
-> thresholds, an 18,708-character dictionary, and tier-aware cache/status
-> keys. 0.13.1 is additive and adds no breaking API change.
+> Current release: **0.13.2**. This patch bumps the shared **embroider
+> 0.17.2**, which preflights ONNX Runtime presence and version (>= 1.27)
+> before `ort` loads the library and returns a clear error instead of a
+> panic; 0.13.1's figure changes remain: embedded bitmap boxes are flipped
+> to top-down once at construction, `Auto` fast-path pages cluster vector
+> drawing paths, crop captioned figures, and report
+> `IssueKind::MissingFigure` when a likely figure emits no picture. The
+> 0.13.0 PP-OCRv6 OCR changes remain: **PP-OCRv6 small** default (medium
+> opt-in via `ocr_model_tier`) from `opticsWolf/rapidocr-ppocrv6-onnx`,
+> with BGR preprocessing, PP-OCRv6 DB thresholds, an 18,708-character
+> dictionary, and tier-aware cache/status keys. 0.13.x is additive and adds
+> no breaking API change.
 
 > Template: `legacy/docs/architecture.md` (pure-Python bobine v0.2.0).
 
@@ -451,7 +454,12 @@ the shared pin resolution and cache surface (`cache_info_files`,
 `fetch_repo_file`), and — since 0.9 — the one runtime locator
 (`diag::locate_runtime` + `diag::prepare_cuda_dirs`, wrapped by
 `runtime.rs`), so bobine, embroider and okfgraph find the same
-`onnxruntime` binary without importing the Python module. Model fetch is
+`onnxruntime` binary without importing the Python module. Since 0.13.2
+(embroider 0.17.2), model opens also benefit from embroider's pre-load
+runtime check: a missing or older-than-1.27 library is refused with a
+clear error naming the file, version, and minimum instead of an `ort`
+panic, and a failed check is not cached so a corrected path can be
+retried. Model fetch is
 per-slot `hf_fetch`/explicit paths with this engine's own `hf_hub` clients
 and repo constants (§8); every session is built and run here
 (`session_builder` + slot code). embroider never sees converter weights

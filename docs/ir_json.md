@@ -1,6 +1,6 @@
-# `bobine-ir` JSON document (0.13.1)
+# `bobine-ir` JSON document (0.13.2)
 
-Schema version 1 was introduced in 0.11.0 and is unchanged in 0.12.0, 0.13.0, and 0.13.1.
+Schema version 1 was introduced in 0.11.0 and is unchanged in 0.12.0, 0.13.0, 0.13.1, and 0.13.2.
 `bobine::export::json` exports a `ConvertedIr` as a small versioned envelope:
 
 ```json

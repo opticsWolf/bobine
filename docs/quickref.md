@@ -5,11 +5,12 @@ Python bindings; the Python package imports with **zero ML dependencies**
 (no torch, no optimum, no opencv) and degrades gracefully when optional
 models are missing.
 
-> Current release: **0.13.1** (figure placement/captioning fixes and vector
-> figures in `Auto`; 0.13.0's PP-OCRv6 OCR retains small default, medium
-> opt-in). 0.13.1 is additive: existing config wire formats and public APIs
-> stay compatible; `PdfSource::drawings` and `IssueKind::MissingFigure`
-> (`"missing_figure"`) are additive.
+> Current release: **0.13.2** (embroider 0.17.2 runtime preflight; retains
+> 0.13.1's figure placement/captioning fixes and `Auto` vector figures, and
+> 0.13.0's PP-OCRv6 OCR with small default / medium opt-in). 0.13.2 is
+> additive: existing config wire formats and public APIs stay compatible;
+> `PdfSource::drawings` and `IssueKind::MissingFigure` (`"missing_figure"`)
+> remain additive.
 
 > Template: `legacy/docs/quickref.md` (pure-Python bobine v0.2.0).
 
@@ -232,9 +233,16 @@ never imports the module (importing it would load a second copy).
 `dylib` is `None` and *nothing else happens* — no CUDA prep, no probe, no
 loader call — so a machine whose only `onnxruntime` is a stale copy on the
 OS loader path reports the fact quietly instead of panicking. Refuse to
-open an ONNX pass there; the fast Office/text paths still work. The search and the CUDA
-preparation are Rust (`src/runtime.rs` over `embroider::diag`); the Python
-layer only passes `sys.path` and mirrors the choice into `os.environ`.
+open an ONNX pass there; the fast Office/text paths still work.
+
+Since 0.13.2 (embroider 0.17.2), every model open also checks the loaded
+ONNX Runtime version (>= 1.27) before `ort` touches it. A missing or too-old
+library returns a clear error naming the file, its version, and the minimum
+instead of an `ort` panic / `OrtGetApiBase` failure; a failed check is not
+cached, so correcting the path and retrying in the same process works. The
+search and the CUDA preparation are Rust (`src/runtime.rs` over
+`embroider::diag`); the Python layer only passes `sys.path` and mirrors the
+choice into `os.environ`.
 
 
 ## Warm converter and the host (0.9)

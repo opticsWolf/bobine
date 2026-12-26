@@ -1,5 +1,21 @@
 # Changelog — bobine
 
+## 0.13.2 — 2026-12-26
+
+Dependency and runtime-hardening patch; additive, with no API or config
+changes.
+
+### Changed
+
+- **embroider 0.17.1 → 0.17.2.** Lockfile-only bump inside the existing
+  `>=0.15, <0.18` range. Every model open now checks ONNX Runtime presence
+  and version (>= 1.27) before `ort` loads the library and returns a clear
+  error naming the file, its version, and the minimum instead of risking an
+  `ort` panic / `OrtGetApiBase` failure; a failed check is not cached, so
+  `configure_runtime` can correct the path in the same process. No model or
+  vector changes. README, quickref, architecture and site updated for the
+  new pin and runtime preflight.
+
 ## 0.13.1 — 2026-12-26
 
 Patch release fixing figure placement and captioning and restoring vector
