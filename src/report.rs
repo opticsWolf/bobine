@@ -63,11 +63,14 @@ pub enum IssueKind {
     Cancelled,
     /// The document timeout stopped the run before this page.
     Timeout,
+    /// The page has figure captions or many drawing paths, but no picture was
+    /// emitted.
+    MissingFigure,
 }
 
 impl IssueKind {
     /// Snake-case name (`"model_fallback"`, `"structured_math_unreadable"`,
-    /// `"image_extraction"`, `"cancelled"`, `"timeout"`).
+    /// `"image_extraction"`, `"cancelled"`, `"timeout"`, `"missing_figure"`).
     pub fn as_str(&self) -> &'static str {
         match self {
             IssueKind::ModelFallback => "model_fallback",
@@ -75,6 +78,7 @@ impl IssueKind {
             IssueKind::ImageExtraction => "image_extraction",
             IssueKind::Cancelled => "cancelled",
             IssueKind::Timeout => "timeout",
+            IssueKind::MissingFigure => "missing_figure",
         }
     }
 }
@@ -270,6 +274,11 @@ mod tests {
         assert_eq!(IssueKind::Cancelled.as_str(), "cancelled");
         assert_eq!(IssueKind::Timeout.as_str(), "timeout");
         assert_eq!(serde_json::to_value(IssueKind::Timeout).unwrap(), "timeout");
+        assert_eq!(IssueKind::MissingFigure.as_str(), "missing_figure");
+        assert_eq!(
+            serde_json::to_value(IssueKind::MissingFigure).unwrap(),
+            "missing_figure"
+        );
 
         let issue = PageIssue::new(3, IssueKind::ImageExtraction, "boom");
         let json = serde_json::to_value(&issue).unwrap();

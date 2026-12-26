@@ -211,7 +211,11 @@ r 2 j r j The dispersion relation α k k [0 2π), can be nu-merically computed o
 
 
 
-![](assets/p3/img0.png)
+![](assets/p3/img2.png)
+
+
+
+![](assets/p3/img3.png)
 
 symmetric with respect to k π [67]. This generalized Kramers’ theorem implies that any eigenvector at (k, α has a Kramers partner at (2π k, α), and together they form a Kramers pair. Since the unit cell has three sites, there are three bulk bands and two band gaps. For any α in a band gap, there is a Kramers pair of topologically protected edge states. This pair of edge states are called helical since they have opposite group velocities.
 
@@ -263,10 +267,6 @@ where α α k0 β β k0), and 0
 
 **X**(1)r 44 σ2
 
-
-
-![](assets/p3/img2.png)
-
 **X**⁽¹⁾r **X**(2)r 22 2α0
 
 2α0 σ
@@ -282,5 +282,5 @@ where α α k0 β β k0), and 0
 Note that setting A = 0 or B = 0 in Eq. (11) recovers the scalar nonlinear Schr¨odinger (NLS) equation in Ref. [57]. The two-component CNLS equation is the universal envelope equation for nonlinear interactions between two quasi-monochromatic plane waves [68, 69]. Over decades,
 
 
+![](assets/p3/img0.png)
 ![](assets/p3/img1.png)
-![](assets/p3/img3.png)

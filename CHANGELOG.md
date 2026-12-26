@@ -1,5 +1,35 @@
 # Changelog — bobine
 
+## Unreleased
+
+### Fixed
+
+- **Embedded bitmap placement and captioning (#2).** `EmbeddedAsset::bbox_pts`
+  is now flipped from PDF-native bottom-up points to top-down once at
+  construction, and `interleave_images` flips page characters to top-down
+  before matching anchors and captions. Embedded bitmaps no longer land above
+  the wrong line in `Auto` or replace a mirrored-height figure region in
+  `Always`. `gallery_sources` now also honors `RenderOpts::min_figure_area_pts`
+  instead of a fixed `100.0`.
+- **Vector figures in `Auto` mode and missing-figure reporting (#3).** On the
+  fast path in `Auto` mode (when `extract_images` is enabled), bobine now
+  reads vector drawing subpaths through `PdfSource::drawings`, clusters nearby
+  paths (filtering page backgrounds, isolated rules, and table grids), crops
+  clusters associated with figure captions from a single page render, and
+  interleaves them alongside embedded bitmaps. Pages with `extract_images`
+  enabled that contain figure captions or substantial non-table vector
+  drawings (≥ 15 primitives) but emit no picture now record
+  `IssueKind::MissingFigure` (`"missing_figure"`) and report
+  `RunStatus::PartialSuccess`.
+
+### Golden changes (deliberate)
+
+- `tests/golden/2608.05540.figures.golden.md`: page 20/23/24 figures now sit
+  below page numbers and immediately above their own `Figure 1–4` captions
+  (with proper alt text on `p22/img0.png` and `p23/img1.png`).
+- `tests/golden/solitons.figures.golden.md`: page 3 embedded images are now
+  ordered top-down instead of bottom-up.
+
 ## 0.13.0 — 2026-12-19
 
 Default OCR moves from PP-OCRv5 mobile to **PP-OCRv6 small**; **medium** is

@@ -81,6 +81,21 @@ pub struct SourceImage {
     pub height: u32,
 }
 
+/// Placement info for one vector drawing subpath on a page.
+///
+/// Coordinates arrive in PDF-native bottom-up points (same convention as
+/// [`SourceChar`] and [`SourceImage`]) and are flipped to top-down before
+/// geometric grouping against text lines and captions.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct SourceDrawing {
+    /// Rendered bounding box in PDF-native bottom-up points (stroke-inflated).
+    pub bbox: Rect,
+    /// True when every segment in this subpath is axis-aligned (line/rect).
+    pub is_axis_aligned: bool,
+    /// Number of drawing primitives (lines, curves, rectangles) in this subpath.
+    pub primitives: usize,
+}
+
 /// Abstract view of an opened PDF document.
 pub trait PdfSource {
     fn page_count(&mut self) -> Result<usize>;
@@ -116,6 +131,12 @@ pub trait PdfSource {
     /// order (the same order `extract_image_files` writes files in).
     /// Default: none.
     fn images(&mut self, _index: usize) -> Result<Vec<SourceImage>> {
+        Ok(Vec::new())
+    }
+
+    /// Vector drawing primitives (subpaths) on a page, in PDF-native
+    /// bottom-up points. Default: none.
+    fn drawings(&mut self, _index: usize) -> Result<Vec<SourceDrawing>> {
         Ok(Vec::new())
     }
 
@@ -426,6 +447,14 @@ impl PdfSource for PdfDocumentSource {
             })
     }
 
+    fn drawings(&mut self, index: usize) -> Result<Vec<SourceDrawing>> {
+        let paths = self
+            .document
+            .extract_paths(index)
+            .map_err(|e| BobineError::PdfOxide(format!("extract_paths: {e}")))?;
+        Ok(paths.iter().flat_map(path_to_drawings).collect())
+    }
+
     fn structured_math(&mut self, index: usize) -> Result<Vec<MathSpan>> {
         self.structured_math_with_limits(index, 10_000, 1024 * 1024)
     }
@@ -657,6 +686,155 @@ impl PdfSource for Pdf {
             })
             .collect())
     }
+}
+
+/// Split a `pdf_oxide` path into bobine-owned subpaths with stroke-inflated
+/// bottom-up bounding boxes. Invisible/clip paths and large unstroked
+/// near-white fills (page/cell backgrounds) are discarded.
+fn path_to_drawings(path: &pdf_oxide::elements::PathContent) -> Vec<SourceDrawing> {
+    use pdf_oxide::elements::PathOperation;
+
+    let has_stroke = path.has_stroke();
+    let has_fill = path.has_fill();
+    if !has_stroke && !has_fill {
+        return Vec::new();
+    }
+    let half = if has_stroke {
+        path.stroke_width * 0.5
+    } else {
+        0.0
+    };
+    let is_near_white_fill = !has_stroke
+        && path
+            .fill_color
+            .is_some_and(|c| c.r > 0.98 && c.g > 0.98 && c.b > 0.98);
+
+    struct Subpath {
+        active: bool,
+        min_x: f32,
+        min_y: f32,
+        max_x: f32,
+        max_y: f32,
+        cur: (f32, f32),
+        start: (f32, f32),
+        is_axis_aligned: bool,
+        primitives: usize,
+    }
+    impl Subpath {
+        fn new() -> Self {
+            Self {
+                active: false,
+                min_x: f32::INFINITY,
+                min_y: f32::INFINITY,
+                max_x: f32::NEG_INFINITY,
+                max_y: f32::NEG_INFINITY,
+                cur: (0.0, 0.0),
+                start: (0.0, 0.0),
+                is_axis_aligned: true,
+                primitives: 0,
+            }
+        }
+        fn include(&mut self, x: f32, y: f32) {
+            self.min_x = self.min_x.min(x);
+            self.max_x = self.max_x.max(x);
+            self.min_y = self.min_y.min(y);
+            self.max_y = self.max_y.max(y);
+        }
+        fn flush(&mut self, out: &mut Vec<SourceDrawing>, half: f32, skip_white: bool) {
+            if self.active
+                && self.primitives > 0
+                && self.min_x.is_finite()
+                && self.min_y.is_finite()
+            {
+                let x0 = self.min_x - half;
+                let y0 = self.min_y - half;
+                let x1 = self.max_x + half;
+                let y1 = self.max_y + half;
+                let w = (x1 - x0).max(0.0);
+                let h = (y1 - y0).max(0.0);
+                if (w > 0.0 || h > 0.0) && !(skip_white && w * h >= 400.0) {
+                    out.push(SourceDrawing {
+                        bbox: Rect::new(x0, y0, w, h),
+                        is_axis_aligned: self.is_axis_aligned,
+                        primitives: self.primitives,
+                    });
+                }
+            }
+            *self = Self::new();
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut sub = Subpath::new();
+    for op in &path.operations {
+        match *op {
+            PathOperation::MoveTo(x, y) => {
+                sub.flush(&mut out, half, is_near_white_fill);
+                sub.active = true;
+                sub.cur = (x, y);
+                sub.start = (x, y);
+                sub.include(x, y);
+            }
+            PathOperation::LineTo(x, y) => {
+                if !sub.active {
+                    sub.active = true;
+                    sub.cur = (x, y);
+                    sub.start = (x, y);
+                }
+                let dx = (x - sub.cur.0).abs();
+                let dy = (y - sub.cur.1).abs();
+                if dx > 0.5 && dy > 0.5 {
+                    sub.is_axis_aligned = false;
+                }
+                sub.include(x, y);
+                sub.cur = (x, y);
+                sub.primitives += 1;
+            }
+            PathOperation::CurveTo(x1, y1, x2, y2, x3, y3) => {
+                if !sub.active {
+                    sub.active = true;
+                    sub.start = (x1, y1);
+                }
+                sub.is_axis_aligned = false;
+                for (px, py) in [(x1, y1), (x2, y2), (x3, y3)] {
+                    sub.include(px, py);
+                }
+                sub.cur = (x3, y3);
+                sub.primitives += 1;
+            }
+            PathOperation::Rectangle(x, y, w, h) => {
+                sub.flush(&mut out, half, is_near_white_fill);
+                let x0 = x.min(x + w) - half;
+                let y0 = y.min(y + h) - half;
+                let x1 = x.max(x + w) + half;
+                let y1 = y.max(y + h) + half;
+                let rw = (x1 - x0).max(0.0);
+                let rh = (y1 - y0).max(0.0);
+                if (rw > 0.0 || rh > 0.0) && !(is_near_white_fill && rw * rh >= 400.0) {
+                    out.push(SourceDrawing {
+                        bbox: Rect::new(x0, y0, rw, rh),
+                        is_axis_aligned: true,
+                        primitives: 1,
+                    });
+                }
+            }
+            PathOperation::ClosePath => {
+                if sub.active {
+                    let dx = (sub.start.0 - sub.cur.0).abs();
+                    let dy = (sub.start.1 - sub.cur.1).abs();
+                    if dx > 0.5 || dy > 0.5 {
+                        if dx > 0.5 && dy > 0.5 {
+                            sub.is_axis_aligned = false;
+                        }
+                        sub.primitives += 1;
+                    }
+                    sub.cur = sub.start;
+                }
+            }
+        }
+    }
+    sub.flush(&mut out, half, is_near_white_fill);
+    out
 }
 
 // Thirteen parser inputs are threaded from the structure-tree walk; grouping
@@ -1168,6 +1346,8 @@ pub(crate) mod fake {
         /// Structured tables served by `tables_in_rect` when their bbox
         /// intersects the query rect.
         pub tables: Vec<(Rect, SourceTable)>,
+        /// Vector drawing subpaths served by `drawings`.
+        pub drawings: Vec<SourceDrawing>,
         pub media_box: [f32; 4],
         /// PNG bytes returned by `render_png` (a tiny valid PNG by default).
         pub rendered: Vec<u8>,
@@ -1225,6 +1405,12 @@ pub(crate) mod fake {
         #[allow(dead_code)] // Test fixture builder kept for cases that supply a source table.
         pub fn with_table(mut self, rect: Rect, table: SourceTable) -> Self {
             self.tables.push((rect, table));
+            self
+        }
+
+        #[allow(dead_code)] // Test fixture builder kept for vector-figure cases.
+        pub fn with_drawing(mut self, drawing: SourceDrawing) -> Self {
+            self.drawings.push(drawing);
             self
         }
 
@@ -1364,6 +1550,10 @@ pub(crate) mod fake {
                 .filter(|(r, _)| hit(r))
                 .map(|(_, t)| t.clone())
                 .collect())
+        }
+
+        fn drawings(&mut self, index: usize) -> Result<Vec<SourceDrawing>> {
+            Ok(self.pages[index].drawings.clone())
         }
     }
 }

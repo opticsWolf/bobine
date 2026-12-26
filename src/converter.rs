@@ -18,7 +18,7 @@ use crate::ir::{
     display_latex_from_markdown, picture_src_from_markdown,
 };
 use crate::math_source::{EmbeddedFile, MathOrigin, MathSourceReport, MathSpan};
-use crate::pdf_source::{PdfDocumentSource, PdfSource, SourceChar};
+use crate::pdf_source::{PdfDocumentSource, PdfSource, SourceChar, SourceDrawing};
 use crate::progress::{Phase, PhaseEvent};
 use crate::rapid_layout::LayoutRegion;
 use crate::rapid_ocr::OcrLine;
@@ -224,14 +224,19 @@ fn claim_ranks(sorted: &[crate::rapid_layout::LayoutRegion]) -> (Vec<usize>, Vec
 /// (Verified 2026-11-07 on PyMuPDF/PLOS/arxiv PDFs: a top-of-page title
 /// glyph reports y=692 on a 792pt page. pdf_oxide-writer files report the
 /// same bottom-up convention.)
+/// Convert a PDF-native bottom-up rectangle (points) to top-down points.
+fn flip_rect_topdown(rect: Rect, page_h: f32) -> Rect {
+    Rect::new(
+        rect.x,
+        page_h - rect.y - rect.height,
+        rect.width,
+        rect.height,
+    )
+}
+
 fn flip_chars_topdown(chars: &mut [SourceChar], page_h: f32) {
     for c in chars.iter_mut() {
-        c.bbox = Rect::new(
-            c.bbox.x,
-            page_h - c.bbox.y - c.bbox.height,
-            c.bbox.width,
-            c.bbox.height,
-        );
+        c.bbox = flip_rect_topdown(c.bbox, page_h);
     }
 }
 
@@ -2368,6 +2373,10 @@ impl HybridConverter {
             let assets = if self.config.render.extract_images {
                 match self.extract_page_images(pdf, i, work_dir) {
                     Ok(paths) => {
+                        let page_h = page_media_box(pdf, i)
+                            .ok()
+                            .map(|m| m[3])
+                            .filter(|&h| h > 0.0);
                         let infos = pdf.images(i).unwrap_or_default();
                         paths
                             .into_iter()
@@ -2381,7 +2390,10 @@ impl HybridConverter {
                                         .map(|n| n.to_string_lossy().into_owned())
                                         .unwrap_or_default()
                                 ),
-                                bbox_pts: im.bbox,
+                                bbox_pts: im.bbox.map(|b| match page_h {
+                                    Some(h) => flip_rect_topdown(b, h),
+                                    None => b,
+                                }),
                             })
                             .collect()
                     }
@@ -2412,6 +2424,15 @@ impl HybridConverter {
             };
             self.record_page_ir(i, page_ir, &page_md, &gallery);
             let final_md = append_gallery_markdown(page_md, &gallery);
+            if self.config.render.extract_images
+                && !final_md.contains("![")
+                && let Some(reason) = missing_figure_reason(pdf, i, &self.config.render)
+            {
+                warn!("page {}: {}", i + 1, reason);
+                self.last_report
+                    .issues
+                    .push(PageIssue::new(i, IssueKind::MissingFigure, reason));
+            }
             blocks.push(final_md);
             match path {
                 PagePath::Fast => self.last_report.pages_fast += 1,
@@ -2526,6 +2547,7 @@ impl HybridConverter {
                         | IssueKind::ImageExtraction
                         | IssueKind::StructuredMathUnreadable
                         | IssueKind::Timeout
+                        | IssueKind::MissingFigure
                 )
             });
             self.last_report.status = if degraded {
@@ -3067,6 +3089,25 @@ impl HybridConverter {
         } else {
             fast_page_markdown(pdf, index)?
         };
+        if self.config.routing.routing_mode == RoutingMode::Auto
+            && self.config.render.extract_images
+        {
+            let vector_assets =
+                extract_vector_figures(pdf, index, &self.config.render, work_dir, assets);
+            if !vector_assets.is_empty() {
+                let mut combined = Vec::with_capacity(assets.len() + vector_assets.len());
+                combined.extend_from_slice(assets);
+                combined.extend(vector_assets);
+                return Ok(interleave_images(
+                    pdf,
+                    index,
+                    &self.config.render,
+                    &md,
+                    work_dir,
+                    &combined,
+                ));
+            }
+        }
         Ok(interleave_images(
             pdf,
             index,
@@ -3452,7 +3493,7 @@ fn gallery_sources(
             continue; // already referenced inline by figure branch / interleave
         }
         if let Some(b) = a.bbox_pts
-            && f64::from(b.width) * f64::from(b.height) < 100.0
+            && f64::from(b.width) * f64::from(b.height) < render.min_figure_area_pts
         {
             continue; // decoration (logo/rule/bullet)
         }
@@ -3524,10 +3565,29 @@ fn normalize_with_offsets(s: &str) -> (String, Vec<usize>) {
 /// for image alt text. Non-captions yield `None` — empty alt is better than
 /// a wrong one.
 fn caption_alt(text: &str, max_chars: usize) -> Option<String> {
+    caption_alt_kind(text, max_chars, true, true)
+}
+
+fn figure_caption_alt(text: &str, max_chars: usize) -> Option<String> {
+    caption_alt_kind(text, max_chars, true, false)
+}
+
+fn table_caption_alt(text: &str, max_chars: usize) -> Option<String> {
+    caption_alt_kind(text, max_chars, false, true)
+}
+
+fn caption_alt_kind(
+    text: &str,
+    max_chars: usize,
+    allow_figure: bool,
+    allow_table: bool,
+) -> Option<String> {
     let collapsed: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut words = collapsed.split(' ');
     let first = words.next()?.trim_end_matches(['.', ':']).to_lowercase();
-    if !matches!(first.as_str(), "figure" | "fig" | "table" | "abb" | "plate") {
+    let is_fig = matches!(first.as_str(), "figure" | "fig" | "abb" | "plate");
+    let is_tab = first == "table";
+    if !((allow_figure && is_fig) || (allow_table && is_tab)) {
         return None;
     }
     let rest = words.next()?;
@@ -3884,6 +3944,414 @@ fn nearby_caption_text(
     })
 }
 
+const VECTOR_CLUSTER_GAP_PTS: f32 = 12.0;
+const VECTOR_MIN_EXTENT_PTS: f32 = 20.0;
+const VECTOR_CROP_PAD_PTS: f32 = 4.0;
+const VECTOR_CAPTION_BELOW_PTS: f32 = 65.0;
+const VECTOR_CAPTION_ABOVE_PTS: f32 = 45.0;
+const VECTOR_CAPTION_X_MARGIN_PTS: f32 = 120.0;
+const MANY_DRAWING_PRIMITIVES: usize = 15;
+
+#[derive(Debug, Clone)]
+struct DrawingCluster {
+    bbox: Rect,
+    is_axis_aligned: bool,
+    primitives: usize,
+}
+
+fn rect_intersection_area(a: &Rect, b: &Rect) -> f32 {
+    let ix = (a.x + a.width).min(b.x + b.width) - a.x.max(b.x);
+    let iy = (a.y + a.height).min(b.y + b.height) - a.y.max(b.y);
+    if ix <= 0.0 || iy <= 0.0 { 0.0 } else { ix * iy }
+}
+
+fn rects_union(a: &Rect, b: &Rect) -> Rect {
+    let x0 = a.x.min(b.x);
+    let y0 = a.y.min(b.y);
+    let x1 = (a.x + a.width).max(b.x + b.width);
+    let y1 = (a.y + a.height).max(b.y + b.height);
+    Rect::new(x0, y0, x1 - x0, y1 - y0)
+}
+
+fn rects_within_gap(a: &Rect, b: &Rect, gap: f32) -> bool {
+    !(a.x + a.width + gap < b.x
+        || b.x + b.width + gap < a.x
+        || a.y + a.height + gap < b.y
+        || b.y + b.height + gap < a.y)
+}
+
+/// Group nearby top-down vector drawing subpaths into connected clusters.
+/// Full-page background frames and zero-extent entries are excluded first.
+fn cluster_drawings(
+    drawings: &[SourceDrawing],
+    page_w: f32,
+    page_h: f32,
+    gap: f32,
+) -> Vec<DrawingCluster> {
+    let page_area = page_w * page_h;
+    let mut items: Vec<DrawingCluster> = drawings
+        .iter()
+        .filter_map(|d| {
+            let b = flip_rect_topdown(d.bbox, page_h);
+            let w = b.width.max(0.0);
+            let h = b.height.max(0.0);
+            if w <= 0.0 && h <= 0.0 {
+                return None;
+            }
+            if page_area > 0.0
+                && ((w >= 0.9 * page_w && h >= 0.9 * page_h) || w * h >= 0.85 * page_area)
+            {
+                return None;
+            }
+            Some(DrawingCluster {
+                bbox: Rect::new(b.x, b.y, w, h),
+                is_axis_aligned: d.is_axis_aligned,
+                primitives: d.primitives.max(1),
+            })
+        })
+        .collect();
+    if items.is_empty() {
+        return Vec::new();
+    }
+
+    items.sort_by(|a, b| {
+        a.bbox
+            .x
+            .partial_cmp(&b.bbox.x)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+
+    let n = items.len();
+    let mut parent: Vec<usize> = (0..n).collect();
+    fn find(parent: &mut [usize], mut x: usize) -> usize {
+        while parent[x] != x {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+        }
+        x
+    }
+    for i in 0..n {
+        let max_x = items[i].bbox.x + items[i].bbox.width + gap;
+        for j in (i + 1)..n {
+            if items[j].bbox.x > max_x {
+                break;
+            }
+            if rects_within_gap(&items[i].bbox, &items[j].bbox, gap) {
+                let ri = find(&mut parent, i);
+                let rj = find(&mut parent, j);
+                if ri != rj {
+                    parent[rj] = ri;
+                }
+            }
+        }
+    }
+
+    let mut groups: std::collections::BTreeMap<usize, DrawingCluster> =
+        std::collections::BTreeMap::new();
+    for (i, item) in items.into_iter().enumerate() {
+        let root = find(&mut parent, i);
+        groups
+            .entry(root)
+            .and_modify(|g| {
+                g.bbox = rects_union(&g.bbox, &item.bbox);
+                g.is_axis_aligned &= item.is_axis_aligned;
+                g.primitives += item.primitives;
+            })
+            .or_insert(item);
+    }
+    groups.into_values().collect()
+}
+
+struct TextLineBox {
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    text: String,
+}
+
+fn topdown_text_lines(pdf: &mut dyn PdfSource, index: usize, page_h: f32) -> Vec<TextLineBox> {
+    let Ok(mut chars) = pdf.chars(index) else {
+        return Vec::new();
+    };
+    if chars.is_empty() {
+        return Vec::new();
+    }
+    if page_h > 0.0 {
+        flip_chars_topdown(&mut chars, page_h);
+    }
+    let all: Vec<usize> = (0..chars.len()).collect();
+    let mut lines: Vec<TextLineBox> = cluster_lines(&chars, &all)
+        .into_iter()
+        .map(|l| {
+            let x0 = l
+                .iter()
+                .map(|&i| chars[i].bbox.x)
+                .fold(f32::INFINITY, f32::min);
+            let y0 = l
+                .iter()
+                .map(|&i| chars[i].bbox.y)
+                .fold(f32::INFINITY, f32::min);
+            let x1 = l
+                .iter()
+                .map(|&i| chars[i].bbox.x + chars[i].bbox.width)
+                .fold(f32::NEG_INFINITY, f32::max);
+            let y1 = l
+                .iter()
+                .map(|&i| chars[i].bbox.y + chars[i].bbox.height)
+                .fold(f32::NEG_INFINITY, f32::max);
+            TextLineBox {
+                x0,
+                y0,
+                x1,
+                y1,
+                text: line_string(&chars, &l),
+            }
+        })
+        .collect();
+    lines.sort_by(|a, b| a.y0.partial_cmp(&b.y0).unwrap_or(std::cmp::Ordering::Equal));
+    lines
+}
+
+/// Best matching caption line for a cluster. Returns `(line_index, score, below)`.
+fn nearest_caption_for_cluster(
+    cluster: &Rect,
+    lines: &[TextLineBox],
+    predicate: impl Fn(&str) -> bool,
+) -> Option<(usize, f32, bool)> {
+    let cx0 = cluster.x;
+    let cx1 = cluster.x + cluster.width;
+    let cy0 = cluster.y;
+    let cy1 = cluster.y + cluster.height;
+    let mut best: Option<(usize, f32, bool)> = None;
+    for (li, line) in lines.iter().enumerate() {
+        if !predicate(&line.text) {
+            continue;
+        }
+        if line.x0 >= cx1 + VECTOR_CAPTION_X_MARGIN_PTS
+            || line.x1 <= cx0 - VECTOR_CAPTION_X_MARGIN_PTS
+        {
+            continue;
+        }
+        let candidate = if line.y0 >= cy1 - 4.0 && line.y0 - cy1 <= VECTOR_CAPTION_BELOW_PTS {
+            Some((li, (line.y0 - cy1).max(0.0), true))
+        } else if cy0 >= line.y1 - 4.0 && cy0 - line.y1 <= VECTOR_CAPTION_ABOVE_PTS {
+            // Slight bias toward captions below figures (standard convention).
+            Some((li, (cy0 - line.y1).max(0.0) + 20.0, false))
+        } else {
+            None
+        };
+        if let Some(cand) = candidate
+            && best.is_none_or(|b| cand.1 < b.1)
+        {
+            best = Some(cand);
+        }
+    }
+    best
+}
+
+/// Detect captioned vector-drawing figures on the fast path (`Auto` mode),
+/// crop them from a single page render, and return them as top-down
+/// [`EmbeddedAsset`] entries ready for [`interleave_images`].
+fn extract_vector_figures(
+    pdf: &mut dyn PdfSource,
+    index: usize,
+    render: &crate::config::RenderOpts,
+    work_dir: &Path,
+    embedded_assets: &[EmbeddedAsset],
+) -> Vec<EmbeddedAsset> {
+    let Ok(media) = page_media_box(pdf, index) else {
+        return Vec::new();
+    };
+    let (page_w, page_h) = (media[2], media[3]);
+    if page_w <= 0.0 || page_h <= 0.0 {
+        return Vec::new();
+    }
+    let lines = topdown_text_lines(pdf, index, page_h);
+    if !lines
+        .iter()
+        .any(|l| figure_caption_alt(&l.text, 120).is_some())
+    {
+        return Vec::new();
+    }
+    let drawings = pdf.drawings(index).unwrap_or_default();
+    if drawings.is_empty() {
+        return Vec::new();
+    }
+
+    let clusters = cluster_drawings(&drawings, page_w, page_h, VECTOR_CLUSTER_GAP_PTS);
+    let page_area = page_w * page_h;
+    // Group matched clusters by caption index so multi-panel drawings sharing
+    // one caption merge into a single crop.
+    let mut by_caption: std::collections::BTreeMap<usize, (Rect, bool)> =
+        std::collections::BTreeMap::new();
+    for c in clusters {
+        let area = f64::from(c.bbox.width) * f64::from(c.bbox.height);
+        if c.bbox.width < VECTOR_MIN_EXTENT_PTS
+            || c.bbox.height < VECTOR_MIN_EXTENT_PTS
+            || area < render.min_figure_area_pts
+        {
+            continue;
+        }
+        // Skip clusters already covered by an embedded bitmap (avoid duplicate crops).
+        let covered_by_bitmap = embedded_assets.iter().any(|a| {
+            let Some(ab) = a.bbox_pts else { return false };
+            let c_area = (c.bbox.width * c.bbox.height).max(0.0);
+            c_area > 0.0 && rect_intersection_area(&c.bbox, &ab) / c_area >= 0.6
+        });
+        if covered_by_bitmap {
+            continue;
+        }
+        let Some((cap_idx, fig_score, below)) =
+            nearest_caption_for_cluster(&c.bbox, &lines, |t| figure_caption_alt(t, 120).is_some())
+        else {
+            continue;
+        };
+        if c.is_axis_aligned {
+            let table_closer = nearest_caption_for_cluster(&c.bbox, &lines, |t| {
+                table_caption_alt(t, 120).is_some()
+            })
+            .is_some_and(|(_, t_score, _)| t_score < fig_score);
+            if table_closer {
+                continue;
+            }
+            let bu_bbox = flip_rect_topdown(c.bbox, page_h);
+            if pdf
+                .tables_in_rect(index, bu_bbox)
+                .is_ok_and(|ts| !ts.is_empty())
+            {
+                continue;
+            }
+        }
+        by_caption
+            .entry(cap_idx)
+            .and_modify(|(existing, existing_below)| {
+                let merged = rects_union(existing, &c.bbox);
+                if merged.width * merged.height < 0.75 * page_area {
+                    *existing = merged;
+                    *existing_below = below;
+                }
+            })
+            .or_insert((c.bbox, below));
+    }
+    if by_caption.is_empty() {
+        return Vec::new();
+    }
+
+    let Ok(img) = render_page_image(pdf, index, render.render_dpi) else {
+        warn!(
+            "page {}: failed to render page for vector figures",
+            index + 1
+        );
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (k, (cap_idx, (raw, below))) in by_caption.into_iter().enumerate() {
+        let cap = &lines[cap_idx];
+        let x0 = (raw.x - VECTOR_CROP_PAD_PTS).max(0.0);
+        let x1 = (raw.x + raw.width + VECTOR_CROP_PAD_PTS).min(page_w);
+        let mut y0 = (raw.y - VECTOR_CROP_PAD_PTS).max(0.0);
+        let mut y1 = (raw.y + raw.height + VECTOR_CROP_PAD_PTS).min(page_h);
+        if below {
+            y1 = y1.min((cap.y0 - 1.0).max(raw.y + 1.0));
+        } else {
+            y0 = y0.max((cap.y1 + 1.0).min(raw.y + raw.height - 1.0));
+        }
+        if x1 <= x0 || y1 <= y0 {
+            continue;
+        }
+        let bbox = Rect::new(x0, y0, x1 - x0, y1 - y0);
+        let Some(crop) = crop_image(&img, bbox, render.render_dpi, 0.0) else {
+            continue;
+        };
+        if crop.width() == 0 || crop.height() == 0 {
+            continue;
+        }
+        let path = work_dir
+            .join(&render.image_output_dir)
+            .join(format!("p{index}"))
+            .join(format!("fig{k}.png"));
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if crop.save(&path).is_ok() {
+            let rel_path = format!("{}/p{}/fig{k}.png", render.image_output_dir, index);
+            out.push(EmbeddedAsset {
+                rel_path,
+                bbox_pts: Some(bbox),
+            });
+        }
+    }
+    out.sort_by(|a, b| {
+        let ay = a.bbox_pts.map_or(0.0, |r| r.y);
+        let by = b.bbox_pts.map_or(0.0, |r| r.y);
+        ay.partial_cmp(&by).unwrap_or(std::cmp::Ordering::Equal)
+    });
+    out
+}
+
+/// Explain why a page with no emitted picture likely lost a figure, or `None`
+/// when neither figure captions nor substantial vector drawings are present.
+fn missing_figure_reason(
+    pdf: &mut dyn PdfSource,
+    index: usize,
+    render: &crate::config::RenderOpts,
+) -> Option<String> {
+    let (page_w, page_h) = page_media_box(pdf, index)
+        .ok()
+        .map(|m| (m[2], m[3]))
+        .unwrap_or((0.0, 0.0));
+    let lines = topdown_text_lines(pdf, index, page_h);
+    let fig_captions = lines
+        .iter()
+        .filter(|l| figure_caption_alt(&l.text, 120).is_some())
+        .count();
+    let drawings = pdf.drawings(index).unwrap_or_default();
+    let clusters = if page_w > 0.0 && page_h > 0.0 {
+        cluster_drawings(&drawings, page_w, page_h, VECTOR_CLUSTER_GAP_PTS)
+    } else {
+        Vec::new()
+    };
+    let drawing_primitives: usize = clusters
+        .iter()
+        .filter(|c| {
+            let area = f64::from(c.bbox.width) * f64::from(c.bbox.height);
+            if c.bbox.width < VECTOR_MIN_EXTENT_PTS
+                || c.bbox.height < VECTOR_MIN_EXTENT_PTS
+                || area < render.min_figure_area_pts
+            {
+                return false;
+            }
+            if c.is_axis_aligned {
+                let bu_bbox = flip_rect_topdown(c.bbox, page_h);
+                if pdf
+                    .tables_in_rect(index, bu_bbox)
+                    .is_ok_and(|ts| !ts.is_empty())
+                {
+                    return false;
+                }
+            }
+            true
+        })
+        .map(|c| c.primitives)
+        .sum();
+    if fig_captions > 0 && drawing_primitives > 0 {
+        Some(format!(
+            "page has {fig_captions} figure caption(s) and {drawing_primitives} drawing primitive(s), but no picture was emitted"
+        ))
+    } else if fig_captions > 0 {
+        Some(format!(
+            "page has {fig_captions} figure caption(s), but no picture was emitted"
+        ))
+    } else if drawing_primitives >= MANY_DRAWING_PRIMITIVES {
+        Some(format!(
+            "page has {drawing_primitives} vector drawing primitive(s), but no picture was emitted"
+        ))
+    } else {
+        None
+    }
+}
+
 fn interleave_images(
     pdf: &mut dyn PdfSource,
     index: usize,
@@ -3911,12 +4379,17 @@ fn interleave_images(
         ay.partial_cmp(&by).unwrap_or(std::cmp::Ordering::Equal)
     });
 
-    // Text-layer lines in reading order (y ascending).
-    let Ok(chars) = pdf.chars(index) else {
+    // Text-layer lines in reading order (y ascending, top-down).
+    let Ok(mut chars) = pdf.chars(index) else {
         return md.to_string();
     };
     if chars.is_empty() {
         return md.to_string();
+    }
+    if let Ok(media) = page_media_box(pdf, index)
+        && media[3] > 0.0
+    {
+        flip_chars_topdown(&mut chars, media[3]);
     }
     let all: Vec<usize> = (0..chars.len()).collect();
     let mut lines: Vec<(f32, f32, String)> = cluster_lines(&chars, &all)
@@ -4292,7 +4765,7 @@ pub(crate) struct EmbeddedAsset {
     /// Work-dir-relative link target with forward slashes
     /// (`assets/p{n}/img{k}.{ext}`) — safe to embed in markdown on any OS.
     pub rel_path: String,
-    /// Placement bbox in PDF points (None when not localizable).
+    /// Placement bbox in top-down PDF points (None when not localizable).
     pub bbox_pts: Option<Rect>,
 }
 
@@ -6141,10 +6614,15 @@ mod tests {
 
     #[test]
     fn interleave_places_asset_between_text_bands() {
-        // Two text bands at y=100 and y=300; an asset whose bbox bottom sits
-        // between them must appear between the two texts in the markdown.
+        // Coordinates are PDF-native bottom-up points (page height 792),
+        // matching what pdf_oxide supplies:
+        //   top-down y=100, h=11 -> bottom-up y=681
+        //   top-down y=150, h=100 -> bottom-up y=542 (top-down bottom=250)
+        //   top-down y=255, h=11 -> bottom-up y=526
+        //   top-down y=300, h=11 -> bottom-up y=481
+        let page_h = 792.0f32;
         let mut page = FakePage {
-            media_box: [0.0, 0.0, 612.0, 792.0],
+            media_box: [0.0, 0.0, 612.0, page_h],
             md: Some(
                 "First paragraph text.
 
@@ -6159,7 +6637,7 @@ Second paragraph text."
             page.chars.push(SourceChar::new(
                 ch,
                 50.0 + i as f32 * 8.0,
-                100.0,
+                page_h - 100.0 - 11.0,
                 7.0,
                 11.0,
                 "Helvetica",
@@ -6169,7 +6647,7 @@ Second paragraph text."
             page.chars.push(SourceChar::new(
                 ch,
                 50.0 + i as f32 * 8.0,
-                255.0,
+                page_h - 255.0 - 11.0,
                 7.0,
                 11.0,
                 "Helvetica",
@@ -6179,7 +6657,7 @@ Second paragraph text."
             page.chars.push(SourceChar::new(
                 ch,
                 50.0 + i as f32 * 8.0,
-                300.0,
+                page_h - 300.0 - 11.0,
                 7.0,
                 11.0,
                 "Helvetica",
@@ -6188,7 +6666,7 @@ Second paragraph text."
         let img = image::DynamicImage::new_rgb8(10, 10);
         page.images.push(img);
         page.image_bboxes
-            .push(Some(Rect::new(50.0, 150.0, 200.0, 100.0))); // bottom=250
+            .push(Some(Rect::new(50.0, page_h - 150.0 - 100.0, 200.0, 100.0)));
         let dir = temp_dir("interleave");
         let mut conv = HybridConverter::new(ConverterConfig::default(), &dir);
         let mut pdf = FakePdf::new(vec![page]);
@@ -6207,6 +6685,275 @@ Second paragraph text."
             out.contains("![Figure 1: Test caption here](assets/p0/img0.png)"),
             "alt text expected: {out}"
         );
+    }
+
+    #[test]
+    fn bottom_up_bitmap_does_not_match_mirrored_figure_region() {
+        // Mirrors issue #2: page height 842, Figure 1 top-down y=180..300,
+        // Figure 3 bitmap top-down y=560..680 (bottom-up y=162..282).
+        let page_h = 842.0f32;
+        let fig1_topdown = Rect::new(100.0, 180.0, 200.0, 120.0);
+        let fig3_bottom_up = Rect::new(100.0, page_h - 560.0 - 120.0, 200.0, 120.0);
+        let asset = EmbeddedAsset {
+            rel_path: "assets/p0/img0.png".to_string(),
+            bbox_pts: Some(flip_rect_topdown(fig3_bottom_up, page_h)),
+        };
+        assert!(
+            best_embedded_match(&fig1_topdown, std::slice::from_ref(&asset), 0.6).is_none(),
+            "bottom bitmap must not match Figure 1 region after flip"
+        );
+        let fig3_topdown = Rect::new(100.0, 560.0, 200.0, 120.0);
+        assert_eq!(
+            best_embedded_match(&fig3_topdown, std::slice::from_ref(&asset), 0.6),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn gallery_respects_min_figure_area_pts() {
+        let dir = temp_dir("gallery_min_area");
+        let assets = vec![EmbeddedAsset {
+            rel_path: "assets/p0/small.png".to_string(),
+            bbox_pts: Some(Rect::new(10.0, 10.0, 20.0, 20.0)), // 400 pt²
+        }];
+        let render_default = crate::config::RenderOpts::default(); // min=100
+        assert_eq!(
+            gallery_sources("plain text", &assets, &render_default, &dir).len(),
+            1
+        );
+        let render_high = crate::config::RenderOpts {
+            min_figure_area_pts: 500.0,
+            ..render_default
+        };
+        assert!(
+            gallery_sources("plain text", &assets, &render_high, &dir).is_empty(),
+            "400 pt² image must be skipped when min_figure_area_pts=500"
+        );
+    }
+
+    fn make_solid_png(w: u32, h: u32) -> Vec<u8> {
+        let img = image::DynamicImage::new_rgb8(w, h);
+        let mut buf = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)
+            .unwrap();
+        buf
+    }
+
+    fn push_line_chars(page: &mut FakePage, text: &str, x0: f32, top_y: f32, page_h: f32) {
+        let ch_h = 10.0f32;
+        for (i, ch) in text.chars().enumerate() {
+            page.chars.push(SourceChar::new(
+                ch,
+                x0 + i as f32 * 5.0,
+                page_h - top_y - ch_h,
+                5.0,
+                ch_h,
+                "Helvetica",
+            ));
+        }
+    }
+
+    #[test]
+    fn auto_mode_emits_vector_only_figures_with_captions() {
+        let page_h = 842.0f32;
+        let mut page = FakePage {
+            media_box: [0.0, 0.0, 595.0, page_h],
+            md: Some(
+                "Intro body text long enough for a normal page.\n\n\
+Figure 1. A lens drawn with lines and curves.\n\n\
+Figure 2. A plot drawn with lines.\n\n\
+Closing body text."
+                    .into(),
+            ),
+            rendered: make_solid_png(595, 842), // 72 dpi = 1 px/pt
+            ..FakePage::default()
+        };
+        push_line_chars(
+            &mut page,
+            "Intro body text long enough for a normal page.",
+            60.0,
+            60.0,
+            page_h,
+        );
+        push_line_chars(
+            &mut page,
+            "Figure 1. A lens drawn with lines and curves.",
+            60.0,
+            315.0,
+            page_h,
+        );
+        push_line_chars(
+            &mut page,
+            "Figure 2. A plot drawn with lines.",
+            60.0,
+            515.0,
+            page_h,
+        );
+        push_line_chars(&mut page, "Closing body text.", 60.0, 560.0, page_h);
+
+        // Two vector figures in bottom-up PDF coordinates.
+        page.drawings.push(SourceDrawing {
+            bbox: Rect::new(90.0, page_h - 300.0, 310.0, 120.0), // top-down y=180..300
+            is_axis_aligned: false,
+            primitives: 12,
+        });
+        page.drawings.push(SourceDrawing {
+            bbox: Rect::new(100.0, page_h - 500.0, 320.0, 130.0), // top-down y=370..500
+            is_axis_aligned: false,
+            primitives: 20,
+        });
+
+        let dir = temp_dir("auto_vec_only");
+        let cfg = ConverterConfig::default().with_render(crate::config::RenderOpts {
+            render_dpi: 72,
+            ..Default::default()
+        });
+        let mut conv = HybridConverter::new(cfg, &dir);
+        let mut pdf = FakePdf::new(vec![page]);
+        let out = conv
+            .convert_pdf_source(&mut pdf, &dir.join("work"), &ProgressHooks::default())
+            .unwrap();
+        let p1 = out
+            .find("![Figure 1. A lens drawn with lines and curves.](assets/p0/fig0.png)")
+            .expect("fig0 link missing");
+        let c1 = out.find("\nFigure 1.").unwrap();
+        let p2 = out
+            .find("![Figure 2. A plot drawn with lines.](assets/p0/fig1.png)")
+            .expect("fig1 link missing");
+        let c2 = out.find("\nFigure 2.").unwrap();
+        assert!(p1 < c1 && c1 < p2 && p2 < c2, "wrong order:\n{out}");
+        assert!(
+            conv.last_report().issues.is_empty(),
+            "{:?}",
+            conv.last_report().issues
+        );
+        assert_eq!(conv.last_report().status, RunStatus::Success);
+    }
+
+    #[test]
+    fn auto_mode_skips_table_grid_and_warns_when_no_picture_emitted() {
+        let page_h = 842.0f32;
+        // Case 1: axis-aligned drawing next to a Table caption is not cropped,
+        // and does not trigger MissingFigure.
+        let mut table_page = FakePage {
+            media_box: [0.0, 0.0, 595.0, page_h],
+            md: Some("Table 1. Summary.\n\nBody text.".into()),
+            rendered: make_solid_png(595, 842),
+            ..FakePage::default()
+        };
+        push_line_chars(&mut table_page, "Table 1. Summary.", 60.0, 315.0, page_h);
+        push_line_chars(&mut table_page, "Body text.", 60.0, 360.0, page_h);
+        table_page.drawings.push(SourceDrawing {
+            bbox: Rect::new(80.0, page_h - 300.0, 400.0, 120.0),
+            is_axis_aligned: true,
+            primitives: 10,
+        });
+        let dir1 = temp_dir("auto_table_skip");
+        let cfg = ConverterConfig::default().with_render(crate::config::RenderOpts {
+            render_dpi: 72,
+            ..Default::default()
+        });
+        let mut conv1 = HybridConverter::new(cfg.clone(), &dir1);
+        let mut pdf1 = FakePdf::new(vec![table_page]);
+        let out1 = conv1
+            .convert_pdf_source(&mut pdf1, &dir1.join("work"), &ProgressHooks::default())
+            .unwrap();
+        assert!(!out1.contains("!["), "table must not be cropped: {out1}");
+        assert!(
+            conv1.last_report().issues.is_empty(),
+            "{:?}",
+            conv1.last_report().issues
+        );
+
+        // Case 2: figure caption with no emitted picture records MissingFigure.
+        let mut cap_page = FakePage {
+            media_box: [0.0, 0.0, 595.0, page_h],
+            md: Some("Figure 1. Missing drawing.\n\nBody text.".into()),
+            ..FakePage::default()
+        };
+        push_line_chars(
+            &mut cap_page,
+            "Figure 1. Missing drawing.",
+            60.0,
+            315.0,
+            page_h,
+        );
+        push_line_chars(&mut cap_page, "Body text.", 60.0, 360.0, page_h);
+        let dir2 = temp_dir("missing_fig_cap");
+        let mut conv2 = HybridConverter::new(cfg.clone(), &dir2);
+        let mut pdf2 = FakePdf::new(vec![cap_page]);
+        let _ = conv2
+            .convert_pdf_source(&mut pdf2, &dir2.join("work"), &ProgressHooks::default())
+            .unwrap();
+        assert_eq!(conv2.last_report().status, RunStatus::PartialSuccess);
+        assert!(
+            conv2
+                .last_report()
+                .issues
+                .iter()
+                .any(|i| i.kind == IssueKind::MissingFigure),
+            "{:?}",
+            conv2.last_report().issues
+        );
+
+        // Case 3: many vector drawing primitives with no caption and no picture
+        // records MissingFigure.
+        let mut draw_page = FakePage {
+            media_box: [0.0, 0.0, 595.0, page_h],
+            md: Some("Body text with an uncaptioned diagram.".into()),
+            ..FakePage::default()
+        };
+        push_line_chars(
+            &mut draw_page,
+            "Body text with an uncaptioned diagram.",
+            60.0,
+            60.0,
+            page_h,
+        );
+        draw_page.drawings.push(SourceDrawing {
+            bbox: Rect::new(100.0, page_h - 400.0, 250.0, 180.0),
+            is_axis_aligned: false,
+            primitives: 25,
+        });
+        let dir3 = temp_dir("missing_fig_draw");
+        let mut conv3 = HybridConverter::new(cfg, &dir3);
+        let mut pdf3 = FakePdf::new(vec![draw_page]);
+        let _ = conv3
+            .convert_pdf_source(&mut pdf3, &dir3.join("work"), &ProgressHooks::default())
+            .unwrap();
+        assert_eq!(conv3.last_report().status, RunStatus::PartialSuccess);
+        assert!(
+            conv3
+                .last_report()
+                .issues
+                .iter()
+                .any(|i| i.kind == IssueKind::MissingFigure),
+            "{:?}",
+            conv3.last_report().issues
+        );
+
+        // Case 4: extract_images=false suppresses MissingFigure warning.
+        let dir4 = temp_dir("missing_fig_disabled");
+        let mut conv4 =
+            HybridConverter::new(ConverterConfig::default().with_extract_images(false), &dir4);
+        let mut cap_page2 = FakePage {
+            media_box: [0.0, 0.0, 595.0, page_h],
+            md: Some("Figure 1. Intentionally skipped.".into()),
+            ..FakePage::default()
+        };
+        push_line_chars(
+            &mut cap_page2,
+            "Figure 1. Intentionally skipped.",
+            60.0,
+            315.0,
+            page_h,
+        );
+        let mut pdf4 = FakePdf::new(vec![cap_page2]);
+        let _ = conv4
+            .convert_pdf_source(&mut pdf4, &dir4.join("work"), &ProgressHooks::default())
+            .unwrap();
+        assert!(conv4.last_report().issues.is_empty());
+        assert_eq!(conv4.last_report().status, RunStatus::Success);
     }
 
     #[test]
