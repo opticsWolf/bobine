@@ -1,6 +1,12 @@
 # Changelog — bobine
 
-## Unreleased
+## 0.13.1 — 2026-12-26
+
+Patch release fixing figure placement and captioning and restoring vector
+figures on the default `Auto` fast path. Additive: existing config wire
+formats and public APIs stay compatible; new issue kind
+`IssueKind::MissingFigure` (`"missing_figure"`) and the optional
+`PdfSource::drawings` hook are additive.
 
 ### Fixed
 

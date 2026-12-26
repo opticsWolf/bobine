@@ -5,9 +5,11 @@ Python bindings; the Python package imports with **zero ML dependencies**
 (no torch, no optimum, no opencv) and degrades gracefully when optional
 models are missing.
 
-> Current release: **0.13.0** (PP-OCRv6 OCR; small default, medium opt-in).
-> 0.13 is additive: existing config wire formats and public APIs stay
-> compatible; omitted `ocr_model_tier` defaults to `small`.
+> Current release: **0.13.1** (figure placement/captioning fixes and vector
+> figures in `Auto`; 0.13.0's PP-OCRv6 OCR retains small default, medium
+> opt-in). 0.13.1 is additive: existing config wire formats and public APIs
+> stay compatible; `PdfSource::drawings` and `IssueKind::MissingFigure`
+> (`"missing_figure"`) are additive.
 
 > Template: `legacy/docs/quickref.md` (pure-Python bobine v0.2.0).
 
@@ -284,9 +286,37 @@ settings answer 400.
 | Mode | Behaviour | Models loaded |
 |---|---|---|
 | `Never` | Fast path only (pdf_oxide). No ONNX models loaded. | none |
-| `Auto` *(default)* | Per-page heuristics (math signal / scanned) → full layout+OCR only on flagged pages. | TexTeller + layout + OCR (table lazy on first scanned table) |
+| `Auto` *(default)* | Per-page heuristics (math signal / scanned) → full layout+OCR only on flagged pages; fast-path pages place embedded bitmaps and crop captioned vector figures (0.13.1). | TexTeller + layout + OCR (table lazy on first scanned table) |
 | `Surgical` | Fast path + formula crops via TexTeller; full pipeline only for scanned pages. | TexTeller only |
 | `Always` | Every page through full layout + OCR, with hybrid formula refinement. | TexTeller + layout + OCR (table lazy) |
+
+## Figures and reading order (0.13.1)
+
+- **Embedded bitmaps.** `EmbeddedAsset::bbox_pts` is flipped from PDF-native
+  bottom-up points to top-down once at construction. Bitmap interleaving
+  flips text-layer characters too, so each image lands immediately above the
+  caption below it with that caption as alt text (and never replaces a
+  mirrored-height figure region in `Always`).
+- **Vector figures in `Auto`.** With `extract_images=True`, the fast path
+  asks `PdfSource::drawings` (default: empty) for vector subpaths. Bobine
+  flips them top-down, clusters nearby paths (dropping page backgrounds,
+  isolated rules, and table grids), matches clusters to figure captions
+  above or below, renders the page once, and crops each caption group to
+  `assets/p{page}/fig{k}.png`. Embedded images remain
+  `assets/p{page}/img{k}.{ext}`.
+- **Missing-figure reporting.** A page with figure captions or substantial
+  non-table vector drawings (≥15 primitives) that emits no picture gets an
+  `IssueKind::MissingFigure` (`"missing_figure"`) page issue and the run
+  finishes as `partial_success`. `extract_images=False` disables both
+  extraction and this warning.
+- **Threshold.** `min_figure_area_pts` applies to embedded images, vector
+  figure clusters, and the unreferenced-image gallery.
+
+```python
+out = conv.convert_document("figures.pdf", "/tmp/out")
+if any(i["kind"] == "missing_figure" for i in out["issues"]):
+    log("a captioned figure was not emitted", out["issues"])
+```
 
 ## Device and precision (the stack vocabulary)
 
@@ -398,7 +428,7 @@ import json; data = json.loads(doc.json)  # typed values, formulas kept
 
 | Field | Default | Meaning |
 |---|---|---|
-| `extract_images` | `True` | Save embedded page images to `work_dir` |
+| `extract_images` | `True` | Save embedded page images and `Auto`-mode vector figure crops to `work_dir`; also enables `missing_figure` reporting |
 | `append_unreferenced_images` | `True` | Gallery-append images not referenced in text |
 | `use_onnx` | `True` | Master switch for ONNX passes |
 | `routing_mode` | `Auto` | See table above |
@@ -419,7 +449,7 @@ import json; data = json.loads(doc.json)  # typed values, formulas kept
 | `formula_dpi` | `200` | Renders for formula crops |
 | `detect_headings` | `True` | `#` headings from fast path |
 | `structured_tables` | `True` | Grid-extract table regions before text-dump fallback |
-| `min_figure_area_pts` | `100.0` | Smaller embedded images count as decoration |
+| `min_figure_area_pts` | `100.0` | Smaller embedded images and vector-figure clusters count as decoration; also used by gallery selection |
 | `image_output_dir` | `"assets"` | Asset tree root: `<dir>/p{page}/img{k}.{ext}` |
 | `image_mode` | `Link` | `Link` (default) or `EmbedBase64` (data URIs ≤ cap) |
 | `max_embed_bytes` | `4194304` | 4 MiB cap for `EmbedBase64`; larger figures stay links |
@@ -493,7 +523,14 @@ Errors are `RuntimeError` with stable prefixes: `JATS error: XML parse: …`
 (malformed XML), `JATS error: not a JATS article` (root isn't `<article>`).
 Output dollars are guaranteed balanced (conversion fails otherwise).
 
-## Performance and OCR (0.13.0)
+## Performance and OCR (0.13.0 / 0.13.1)
+
+- **Figures (0.13.1).** `Auto` fast-path pages now extract captioned vector
+  drawings without loading layout/OCR models, and bitmap placement uses
+  top-down bboxes with correct captions. Pages that still lose a figure are
+  flagged as `missing_figure` (`partial_success`) instead of silently
+  passing as `success`. See `CHANGELOG.md` for the deliberate figure-golden
+  updates.
 
 - **PP-OCRv6 (0.13).** Default OCR is PP-OCRv6 small (PP-OCRv6 mirror
   `opticsWolf/rapidocr-ppocrv6-onnx`, revision
@@ -680,7 +717,7 @@ probe, and — since 0.9 — the one runtime locator and CUDA-DLL preparation
 ## Testing
 
 ```bash
-cargo test                 # 275 lib passed / 2 ignored (ORT_DYLIB_PATH required) + integration suites
+cargo test                 # 279 lib passed / 2 ignored (ORT_DYLIB_PATH required) + integration suites
 ORT_DYLIB_PATH=... cargo test --test test_converter   # incl. full-paper AUTO run
 maturin develop && python -m unittest discover -s python/tests   # 88 bindings tests (stdlib, no pytest)
 ```

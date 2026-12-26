@@ -5,12 +5,15 @@ in Rust (`bobine_rs` crate) with Python bindings via PyO3/maturin
 (`import bobine`). This document explains how the pieces fit, the data
 flows, and the non-obvious invariants.
 
-> Current release: **0.13.0**. OCR now defaults to **PP-OCRv6 small**
-> (medium opt-in via `ocr_model_tier`), sourced from the first-party mirror
-> `opticsWolf/rapidocr-ppocrv6-onnx` with BGR preprocessing, PP-OCRv6 DB
+> Current release: **0.13.1**. Embedded bitmap boxes are flipped to
+> top-down once at construction so placement and captions match the page;
+> `Auto` fast-path pages now cluster vector drawing paths, crop captioned
+> figures, and report `IssueKind::MissingFigure` when a likely figure emits
+> no picture. The 0.13.0 PP-OCRv6 OCR changes remain: **PP-OCRv6 small**
+> default (medium opt-in via `ocr_model_tier`) from
+> `opticsWolf/rapidocr-ppocrv6-onnx`, with BGR preprocessing, PP-OCRv6 DB
 > thresholds, an 18,708-character dictionary, and tier-aware cache/status
-> keys; the 0.12 model-path changes remain in the sections below. 0.13 is
-> additive and adds no breaking API change.
+> keys. 0.13.1 is additive and adds no breaking API change.
 
 > Template: `legacy/docs/architecture.md` (pure-Python bobine v0.2.0).
 
@@ -52,18 +55,20 @@ src/
 ├── error.rs          BobineError enum
 ├── format.rs         InputFormat: content-first detection (magic/ZIP/OLE2/
 │                     JATS root), the one dispatch decision
-├── report.rs         RunStatus / IssueKind / Stage / StageTiming /
-│                     ConversionReport / ConvertedOutput
+├── report.rs         RunStatus / IssueKind (incl. MissingFigure) / Stage /
+│                     StageTiming / ConversionReport / ConvertedOutput
 ├── progress.rs       Phase / PhaseEvent progress contract
 ├── engine.rs         OnnxEngine — lazy model manager
 │                     (TexTeller/Layout/OCR/Table/POTATR slots + provider
 │                     resolution + model_status + bounded OCR result cache)
-├── converter.rs      HybridConverter — core PDF/Office pipeline (~4.1 kLOC,
+├── converter.rs      HybridConverter — core PDF/Office pipeline (~4.6 kLOC,
 │                     split into claim_ranks / assign_glyph_owners /
 │                     assign_region_lines / repair_seams / caption_block /
-│                     figure_block / text_block / table_block / math_blocks)
+│                     figure_block / vector-figure clustering/cropping /
+│                     text_block / table_block / math_blocks)
 │                     (internals generic over PdfSource)
-├── pdf_source.rs     PdfSource trait: converter ↔ PDF backend seam;
+├── pdf_source.rs     PdfSource trait: converter ↔ PDF backend seam (chars,
+│                     images, drawings, tables, structured math);
 │                     pdf_oxide adapter + in-memory FakePdf test fakes
 ├── tex_teller.rs     TexTeller ONNX: preprocess → encoder → autoregressive decode
 ├── rapid_layout.rs   PP-DocLayout_plus-L (RT-DETR) → LayoutRegion
@@ -163,6 +168,30 @@ Routing signals (mirroring the Python heuristics):
   (`cmmi`, `cmsy`, `cmex`, …) or unicode math ranges (Greek, U+2200–22FF,
   U+1D400–1D7FF, …) above `math_char_threshold`.
 - **Scanned**: fewer than `scanned_text_threshold` chars + page has images.
+
+### Fast-path figures and diagnostics (0.13.1)
+
+- Embedded images are converted from PDF-native bottom-up points to
+  top-down once when `EmbeddedAsset`s are built. `interleave_images` flips
+  page characters before finding the anchor line and caption, so a bitmap
+  sits above its own caption rather than a line above it; `best_embedded_match`
+  therefore compares like-for-like top-down boxes.
+- In `Auto` mode, when `extract_images` is enabled, `fast_markdown_placed`
+  calls `extract_vector_figures` in addition to placing embedded assets.
+  `PdfSource::drawings` yields bottom-up `SourceDrawing` subpaths (pdf_oxide
+  path operations with stroke inflation; backgrounds/clip paths and large
+  white fills dropped). The converter flips and clusters them (12 pt gap,
+  filtering page-sized frames, rules, and table regions), finds nearby
+  figure captions above/below, renders the page once, and crops one image
+  per caption group to `p{page}/fig{k}.png`. Cluster minimums use
+  `RenderOpts::min_figure_area_pts`, the same threshold as embedded images
+  and the gallery.
+- After a page completes, if `extract_images` is enabled and the page
+  contains figure captions or at least 15 non-table vector primitives but no
+  picture was emitted, a `PageIssue` with
+  `IssueKind::MissingFigure` (`"missing_figure"`) is recorded. `finish_report`
+  turns any `MissingFigure` issue into `RunStatus::PartialSuccess`.
+  `extract_images=false` skips both extraction and the warning.
 
 ### IR alongside Markdown (0.11.0)
 
@@ -437,15 +466,23 @@ The Rust port is *simpler* than the Python one on this front:
 
 | Space | Used for | Source |
 |---|---|---|
-| **PDF points (top-left origin)** | `Rect` from `extract_chars` bboxes, formula boxes, region boxes | pdf_oxide ≥0.3 normalizes `Rect { x, y, width, height }` with y = top edge |
+| **PDF points (bottom-up)** | raw `SourceChar`, `SourceImage`, and `SourceDrawing` boxes at the `PdfSource` seam | pdf_oxide reports PDF-native points counted from the page bottom |
+| **PDF points (top-down)** | formula boxes, region boxes, `EmbeddedAsset::bbox_pts`, IR bboxes | flip once with `page_h - y - height` before geometric matching |
 | **Render pixels** | rendered page images, RapidLayout outputs | `render_page(dpi)`; scale factor `dpi / 72` |
 
 Invariants:
-- `math_boxes_from_chars` returns **points** (pdf_oxide Rect directly).
+- `flip_chars_topdown` / `flip_rect_topdown` convert bottom-up source boxes
+  to top-down before clustering, caption matching, region assignment, and
+  placement. `EmbeddedAsset::bbox_pts` is stored top-down; placement never
+  re-flips it.
+- `math_boxes_from_chars` returns **top-down points** after the source-box
+  conversion.
 - RapidLayout regions arrive in **render pixels** and are converted
   points-ward by dividing by `dpi/72` before cropping.
-- `crop_image` maps points → pixels with `dpi/72`; **no y-flip needed**
-  (pdf_oxide Rect is already top-left, unlike raw PDF coordinates).
+- `crop_image` maps top-down points → pixels with `dpi/72`; **no y-flip
+  needed** there.
+- `SourceImage` and `SourceDrawing` remain in PDF-native bottom-up points at
+  the source seam; the converter flips them immediately before use.
 
 ---
 
@@ -645,7 +682,7 @@ error. Set `ORT_DYLIB_PATH` explicitly in CI/dev (e.g. the venv's
 
 Three layers:
 
-1. **Unit tests** (`#[cfg(test)]` modules, 275 lib tests passed / 2 ignored): pure logic —
+1. **Unit tests** (`#[cfg(test)]` modules, 279 lib tests passed / 2 ignored): pure logic —
    tables parsing, splice/ws_replace, math-font/unicode classifiers,
    TexTeller preprocessing shape/range, white-border trim, LetterBox,
    IoU/NMS, config serde round-trip, Excel renderers (GFM/CSV/JSON schema),
@@ -661,7 +698,8 @@ Three layers:
    0.11 suites `test_source` (10), `test_convert_document` (5), `test_cli`
    (4), `test_jats` (4), `test_phases` (3), `test_pipeline_sources` (2)
    and `test_potatr` (1); 0.12 adds OCR cache/provider tests inside the lib
-   suite, and 0.13 adds OCR tier/dictionary/cache-key tests.
+   suite, 0.13 adds OCR tier/dictionary/cache-key tests, and 0.13.1 adds
+   bottom-up bitmap box, `Auto` vector-figure, and `MissingFigure` tests.
    `test_golden_models` pins Auto/Surgical output (opt-in with
    `--ignored`; `BOBINE_GOLDEN_FIXTURES=a,b` restricts a run/update).
 3. **Python bindings** (`python/tests/`, standard-library `unittest`, no

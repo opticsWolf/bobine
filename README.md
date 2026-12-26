@@ -16,7 +16,7 @@
 - [Why bobine?](#why-bobine)
 - [Installation](#installation) · [Runtime: ONNX Runtime](#runtime-onnx-runtime)
 - [Quick start](#quick-start-python) (Python · Rust)
-- [Routing modes](#routing-modes)
+- [Routing modes](#routing-modes) · [Figure extraction (0.13.1)](#figure-extraction-0131)
 - [Performance](#performance) (CPU vs CUDA vs quantization) · [0.13 OCR model](#013-ocr-model) · [0.12 model-path performance](#012-model-path-performance)
 - [Formula OCR](#formula-ocr) · [OCR batching](#ocr-batching)
 - [Office documents](#office-documents) · [Output contract](#output-contract)
@@ -154,6 +154,27 @@ first use (PP-DocLayout_plus-L ~130 MB, PP-OCRv6 small det+rec+dict
 ~31 MB; medium tier ~139 MB opt-in via `ocr_model_tier`); explicit local
 paths can override them. Missing/broken heavy models degrade gracefully to
 the fast path per page — a conversion never fails because of them.
+
+### Figure extraction (0.13.1)
+
+- Embedded bitmap asset boxes are converted from PDF bottom-up points to
+  top-down points once at asset construction, and image interleaving flips
+  text-layer characters before matching anchor lines and captions. Bitmaps
+  now stay next to their own caption instead of landing above the wrong line
+  or replacing a mirrored-height figure in `Always` (issue #2).
+- On the `Auto` fast path, when `extract_images` is enabled, bobine reads
+  vector drawing subpaths via `PdfSource::drawings`, clusters nearby paths
+  (filtering page backgrounds, isolated rules, and table grids), crops
+  clusters attached to figure captions from a single page render, and
+  interleaves them alongside embedded bitmaps as `p{page}/fig{k}.png`
+  (issue #3). `PdfSource::drawings` defaults to empty for custom sources.
+- When a page has figure captions or substantial non-table vector drawings
+  (≥15 primitives) but emits no picture, the run records an
+  `IssueKind::MissingFigure` (`"missing_figure"`) page issue and finishes as
+  `partial_success` instead of silently dropping figures. `extract_images =
+  false` disables image extraction and suppresses this warning.
+- `min_figure_area_pts` applies consistently to embedded images, vector
+  figure clusters, and gallery sources (which previously used a fixed 100).
 
 Converter models live in the standard HuggingFace hub cache (0.6.0+):
 `cache_dir` is the hub-cache root — an override of the env-resolved
@@ -562,7 +583,11 @@ the default crate build and the Python wheel never pull it in.
 `convert_pdf` returns one markdown string: inline `$…$` / display `$$…$$`
 LaTeX spliced in place, GFM pipe tables, fenced code blocks from monospaced
 font runs, embedded images written to `work_dir`, plus an `okf-asset://` staging store
-for unreferenced figures. Office docs additionally stage pictures into
+for unreferenced figures. Figure extraction writes embedded images as
+`assets/p{page}/img{k}.{ext}` and `Auto`-mode vector figure crops as
+`assets/p{page}/fig{k}.png`; pages that appear to contain captioned figures
+but emit no picture are reported with a `missing_figure` issue. Office docs
+additionally stage pictures into
 `<work_dir>/assets/office/`; workbooks yield `<stem>.<sheet>.csv` +
 `<stem>.json` siblings. For document-level workflows use
 `ingest_document` / `convert_directory`, which return versioned
@@ -571,7 +596,7 @@ for unreferenced figures. Office docs additionally stage pictures into
 ## Testing
 
 ```bash
-cargo test                # 275 lib tests passed / 2 ignored (ORT_DYLIB_PATH required — no dylib = abort)
+cargo test                # 279 lib tests passed / 2 ignored (ORT_DYLIB_PATH required — no dylib = abort)
 cargo test --test test_office --test test_excel --test test_golden   # no models needed
 cargo test --features cli --test test_cli                           # CLI binary exports
 ORT_DYLIB_PATH=... cargo test --test test_converter                 # incl. full-paper AUTO run
